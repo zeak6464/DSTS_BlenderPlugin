@@ -12,7 +12,7 @@ from bpy.types import Operator
 bl_info = {
     "name": "DSTS Unified (Digimon Time Stranger)",
     "author": "Nymic_Razor, Pherakki (Animation), Combined by Assistant",
-    "version": (1, 0, 1),
+    "version": (1, 0, 2),
     "blender": (4, 5, 0),
     "category": "Import-Export",
     "description": "Import/Export .geom and .anim files for Digimon Time Stranger",
