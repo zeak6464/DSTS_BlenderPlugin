@@ -1,6 +1,6 @@
 import bpy
 import numpy as np
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 import math
 import json
 from . import dsts_formats
@@ -52,6 +52,22 @@ def extract_attribute(raw_bytes, stride, num_verts, attr):
         values = values.reshape(num_verts, component_count)
         
     return values
+
+
+def _geometry_bind_matrix(bone):
+    """Compose the source bind transform, including scale along the bone chain."""
+    bind = Matrix.Identity(4)
+    while bone is not None:
+        transform = bone.transform
+        x, y, z, w = transform.quaternion
+        local = Matrix.LocRotScale(
+            Vector(transform.position[:3]),
+            Quaternion((w, x, y, z)),
+            Vector(transform.scale[:3]),
+        )
+        bind = local @ bind
+        bone = bone.parent
+    return bind
 
 # ----------------------------------------------------------
 # Convert Mesh → Blender Mesh (Optimized)
@@ -212,6 +228,14 @@ def import_mesh_object(bl_mesh: dsts_formats.Mesh, armature_obj, materials_dict,
     # --- PARENTING ---
     if armature_obj:
         obj.parent = armature_obj
+        if bl_mesh.flag_2 and (coord_transform is None or isinstance(coord_transform, Matrix)):
+            palette = bl_mesh.matrix_palette
+            if len(palette) == 1 and palette[0].is_geometry:
+                axes = coord_transform if coord_transform is not None else Matrix.Identity(4)
+                # The game uses an identity inverse bind matrix for rigid geometry.
+                # Place the object in bind space for Blender's armature modifier,
+                # keeping its mesh data in the bone-local space used by export.
+                obj.matrix_parent_inverse = axes @ _geometry_bind_matrix(palette[0]) @ axes.inverted()
         mod = obj.modifiers.new(name="Armature", type='ARMATURE')
         mod.object = armature_obj
 
