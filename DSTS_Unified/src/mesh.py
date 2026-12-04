@@ -83,7 +83,7 @@ def import_mesh_object(bl_mesh: dsts_formats.Mesh, armature_obj, materials_dict,
     
     mesh_data.update(calc_edges=True)
 
-    # --- UVs ---
+    # --- UVs and vertex colors ---
     if faces.size > 0:
         loop_v_idxs = np.zeros(len(mesh_data.loops), dtype=np.int32)
         mesh_data.loops.foreach_get("vertex_index", loop_v_idxs)
@@ -94,51 +94,26 @@ def import_mesh_object(bl_mesh: dsts_formats.Mesh, armature_obj, materials_dict,
                 uv_layer = mesh_data.uv_layers.new(name=uv_name)
                 uv_layer.data.foreach_set("uv", uv_data[loop_v_idxs].reshape(-1))
 
-    # --- VERTEX COLORS (Color Attributes) ---
-    if faces.size > 0:
-        # The loop_v_idxs array is already retrieved above for UVs, 
-        # but we check again for robustness in case UVs section is skipped.
-        if 'loop_v_idxs' not in locals():
-             loop_v_idxs = np.zeros(len(mesh_data.loops), dtype=np.int32)
-             mesh_data.loops.foreach_get("vertex_index", loop_v_idxs)
-
-        # Assuming the vertex color attribute is named 'color' in the source data.
-        if "color" in attr_map:
-            color_attr = attr_map["color"]
+        color_attr = attr_map.get("color")
+        if color_attr is not None and color_attr.count in (3, 4):
             color_data = extract_attribute(packed, stride, num_verts, color_attr)
-            
-            # Ensure color data has 4 components (RGBA) for Blender, padding with alpha=1.0 if necessary
-            # Color attributes in Blender are typically 4-component (RGBA) float or byte.
-            if color_attr.count == 3:
-                # Pad with 1.0 alpha
-                alpha_channel = np.ones((num_verts, 1), dtype=color_data.dtype)
-                color_data = np.hstack((color_data, alpha_channel))
-            elif color_attr.count < 3:
-                print(f"Warning: Vertex color attribute 'color' has less than 3 components ({color_attr.count}), skipping.")
-                return obj
-
-            # Normalize uByte/uShort data to float if necessary for Blender's color layer
             if color_data.dtype == np.uint8:
                 color_data = color_data.astype(np.float32) / 255.0
             elif color_data.dtype == np.uint16:
-                 color_data = color_data.astype(np.float32) / 65535.0
-            
-            # Create a new color attribute on the mesh (Blender 3.x API)
-            # Setting 'color' as the attribute name. 
-            # type='FLOAT_COLOR' for float data (which we normalized to)
+                color_data = color_data.astype(np.float32) / 65535.0
+            if color_attr.count == 3:
+                alpha = np.ones((num_verts, 1), dtype=color_data.dtype)
+                color_data = np.hstack((color_data, alpha))
+
             color_layer = mesh_data.color_attributes.new(
                 name='Color', 
                 type='FLOAT_COLOR', 
-                domain='CORNER' # Color is typically per-face-corner (loop)
+                domain='CORNER'
             )
-            
-            # The data is per vertex, but the color layer data is per loop (face corner).
-            # We map the per-vertex data to the per-loop indices.
-            # Blender expects a flattened array of RGBA values.
             loop_colors = color_data[loop_v_idxs].reshape(-1)
-
-            # Set the data for the new color attribute
             color_layer.data.foreach_set("color", loop_colors)
+        elif color_attr is not None:
+            print(f"[DSTS] Mesh '{bl_mesh.name}' - Skipping color attribute with {color_attr.count} components")
 
     # --- NORMALS ---
     if "normal" in attr_map:
@@ -162,8 +137,8 @@ def import_mesh_object(bl_mesh: dsts_formats.Mesh, armature_obj, materials_dict,
         # This ensures the custom normal data block is properly locked and index-matched.
         mesh_data.validate(clean_customdata=False)
         
-        # 4. Optional: If you rely on Normal Maps, calculate tangents now
-        mesh_data.calc_tangents()
+        if mesh_data.polygons and mesh_data.uv_layers.active is not None:
+            mesh_data.calc_tangents()
     
     # --- OBJECT ---
     obj = bpy.data.objects.new(bl_mesh.name, mesh_data)

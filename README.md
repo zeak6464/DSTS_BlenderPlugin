@@ -1,8 +1,8 @@
 # DSTS Unified - Digimon Time Stranger Blender Tools
 
-A Blender addon for importing and exporting `.geom` (3D models) and `.anim` (animations) files from **Digimon Story: Cyber Sleuth** and related games.
+A Blender add-on for importing and exporting `.geom` models and `.anim` animations from **Digimon Story Time Stranger**.
 
-![Blender](https://img.shields.io/badge/Blender-4.5+-orange?logo=blender)
+![Blender](https://img.shields.io/badge/Blender-4.5_LTS-orange?logo=blender)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
 ## Features
@@ -30,10 +30,10 @@ A Blender addon for importing and exporting `.geom` (3D models) and `.anim` (ani
 
 ## Installation
 
-1. Download the latest release or clone this repository
-2. In Blender, go to **Edit → Preferences → Add-ons**
-3. Click **Install** and select the addon folder or zip file
-4. Enable **"DSTS Unified (Digimon Time Stranger)"**
+1. Download `DSTS_Unified.zip` from the repository.
+2. In Blender, open **Edit → Preferences → Add-ons**.
+3. Open the menu in the top right, choose **Install from Disk**, and select the ZIP.
+4. Enable **DSTS Unified (Digimon Time Stranger)**.
 
 ## Usage
 
@@ -46,6 +46,8 @@ A Blender addon for importing and exporting `.geom` (3D models) and `.anim` (ani
 | **DSTS Geom** | Import a `.geom` model file |
 | **DSTS Animation** | Import `.anim` file(s) to an existing armature |
 
+Each imported animation gets a muted NLA track. Unmute a track in Blender's NLA Editor to preview it.
+
 #### Geom Import Options
 - **Custom Images Folder**: Enable to select a custom folder for textures instead of the default `<geom_folder>/images/`
 
@@ -56,9 +58,11 @@ A Blender addon for importing and exporting `.geom` (3D models) and `.anim` (ani
 | Option | Description |
 |--------|-------------|
 | **DSTS Export All** | Export geom + nlst + textures + all animations |
-| **DSTS Geom Only** | Export only the `.geom` file |
+| **DSTS Geom Only** | Export the `.geom` and `.nlst` files, plus optional textures |
 | **DSTS Animation (Single)** | Export a single NLA track |
 | **DSTS Animations (All)** | Batch export all NLA tracks |
+
+Use one action strip per NLA track when exporting animations. Imported tracks can be exported while muted.
 
 #### Export Options
 - **Collection**: Select which collection to export (must have been imported with this addon)
@@ -81,8 +85,8 @@ output_folder/
 
 ## Requirements
 
-- **Blender 4.5+**
-- Python packages: `numpy` (included with Blender)
+- Model import, model export, and **Export All** require **Blender 4.5 LTS on 64-bit Windows**. The bundled model codec uses Python 3.11.
+- Standalone animation import and export were tested in **Blender 4.5.17 LTS** and **Blender 5.1.2** on Windows. Blender includes the required `numpy` package.
 
 ## Known Limitations
 

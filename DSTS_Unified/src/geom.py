@@ -2,26 +2,56 @@ import bpy
 import os
 import re
 import base64
-import glob
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+try:
+    from . import dsts_formats
+except ImportError as error:
+    raise ImportError(
+        "The DSTS model codec could not load. Model import and export require "
+        "64-bit Windows Blender 4.5 LTS (Python 3.11)."
+    ) from error
+
 from . import skeleton
 from . import mesh
 from . import material
 from . import utils
-from . import dsts_formats
+from .nlst import write_nlst
 from .. import data
-from pathlib import Path
-from .anim.InterfaceHundredLine import AnimFileHundredLine
-from .anim.BinaryHundredLine import AnimFileBinary as AnimFileBinaryHundredLine
+from .anim.nla import import_animation
 
 def import_geom(context, filepath, images_folder=None):
+    if not Path(filepath).is_file():
+        raise FileNotFoundError(f"Model file does not exist: {filepath}")
+
     error_state_old = dsts_formats.get_throw_errors()
     error_list_old = dsts_formats.get_error_list()
-    dsts_formats.set_throw_errors(False)
-    dsts_formats.set_error_list([])
+    try:
+        dsts_formats.set_throw_errors(False)
+        dsts_formats.set_error_list([])
+        geom = dsts_formats.Geom.from_file(filepath)
+        new_collection, armature_obj = _build_geom_collection(context, filepath, geom, images_folder)
+        error_list = dsts_formats.get_error_list()
+    finally:
+        dsts_formats.set_throw_errors(error_state_old)
+        dsts_formats.set_error_list(error_list_old)
 
-    geom = dsts_formats.Geom.from_file(filepath)
+    benign_warnings = ("float channels", "ibpm does not match", "light data", "camera data")
+    errors = [error for error in error_list if not any(warning in error.lower() for warning in benign_warnings)]
+    if errors:
+        messages = "\n\n".join(errors)
+        if bpy.app.background:
+            print(f"[DSTS] Model import warnings:\n{messages}")
+        else:
+            bpy.ops.wm.show_errors_window('INVOKE_DEFAULT', errors=messages)
 
-    # Create collection
+    import_animations_for_geom(filepath, armature_obj)
+    return new_collection
+
+
+def _build_geom_collection(context, filepath, geom, images_folder):
     new_collection = bpy.data.collections.new(name="Geom")
     context.scene.collection.children.link(new_collection)
 
@@ -74,182 +104,108 @@ def import_geom(context, filepath, images_folder=None):
                 at.count, at.offset, at.atype, at.dtype = attr.values()
 
 
-    error_list = dsts_formats.get_error_list()
-    
-    # Filter out known benign warnings
-    # - "float channels": known limitation, not a real error
-    # - "Ibpm does not match": facial bones often have intentional scale differences
-    # - "light data" / "camera data": not yet implemented, but doesn't affect model import
-    error_list = [e for e in error_list if 
-                  "float channels" not in e.lower() and 
-                  "ibpm does not match" not in e.lower() and
-                  "light data" not in e.lower() and
-                  "camera data" not in e.lower()]
-
-    if error_list:
-        bpy.ops.wm.show_errors_window('INVOKE_DEFAULT', errors="\n\n".join(error_list))
-
-    dsts_formats.set_throw_errors(error_state_old)
-    dsts_formats.set_error_list(error_list_old)
-    
-    # Auto-import animations from the same directory
-    import_animations_for_geom(filepath, armature_obj)
-    
-    return new_collection
+    return new_collection, armature_obj
 
 
 def import_animations_for_geom(geom_filepath, armature_obj):
-    """Automatically import .anim files that match the geom file"""
+    """Automatically import .anim files that match the geom file."""
     if not armature_obj:
         return
-    
-    geom_dir = os.path.dirname(geom_filepath)
-    geom_stem = os.path.splitext(os.path.basename(geom_filepath))[0]
-    
-    # Look for base animation (same name as geom)
-    base_anim_path = os.path.join(geom_dir, geom_stem + ".anim")
-    
-    # Look for related animations (geom_*.anim pattern)
-    related_anims = glob.glob(os.path.join(geom_dir, geom_stem + "_*.anim"))
-    
-    # Collect all animation paths
-    anim_paths = []
-    if os.path.isfile(base_anim_path):
-        anim_paths.append(base_anim_path)
-    anim_paths.extend(related_anims)
-    
-    if not anim_paths:
-        return
-    
-    bone_names = [b.name for b in armature_obj.data.bones]
-    
-    # Ensure animation data exists
-    if not armature_obj.animation_data:
-        armature_obj.animation_data_create()
-    
-    for anim_path in anim_paths:
+
+    geom_path = Path(geom_filepath)
+    stem = os.path.normcase(geom_path.stem)
+    candidates = []
+    for path in geom_path.parent.iterdir():
+        name = os.path.normcase(path.stem)
+        if path.suffix.lower() == ".anim" and (name == stem or name.startswith(stem + "_")) and path.is_file():
+            candidates.append(path)
+
+    for path in sorted(candidates, key=lambda path: (os.path.normcase(path.stem) != stem, path.name)):
         try:
-            anim_name = os.path.splitext(os.path.basename(anim_path))[0]
-            
-            # Load animation file
-            ab = AnimFileBinaryHundredLine()
-            ab.read(anim_path)
-            anim_data = AnimFileHundredLine.from_binary(ab)
-            
-            # Import to NLA track
-            _import_animation_to_nla(armature_obj, anim_name, anim_data, bone_names)
-            
-        except Exception as e:
-            print(f"[DSTS] Warning: Failed to import animation {anim_path}: {e}")
-            continue
+            import_animation(path, armature_obj)
+        except Exception as error:
+            print(f"[DSTS] Warning: could not import {path}: {error}")
 
-
-def _import_animation_to_nla(armature_obj, anim_name, anim_data, bone_names):
-    """Import animation data to Blender NLA track"""
-    # Create action
-    action = bpy.data.actions.new(anim_name)
-    
-    fps = 1  # Animation frames to Blender frames ratio
-    
-    # Process each bone
-    for bone_idx, bone_name in enumerate(bone_names):
-        if bone_idx >= anim_data.bone_count:
-            break
-        
-        actiongroup = action.groups.new(bone_name)
-        
-        # Get rotation keyframes
-        if bone_idx in anim_data.rotations:
-            rotations = anim_data.rotations[bone_idx]
-            if rotations:
-                for quat_idx in range(4):
-                    fc = action.fcurves.new(
-                        data_path=f'pose.bones["{bone_name}"].rotation_quaternion',
-                        index=quat_idx
-                    )
-                    fc.group = actiongroup
-                    
-                    for frame, rot in rotations.items():
-                        # Convert from DSCS format [x,y,z,w] to Blender [w,x,y,z]
-                        blender_quat = [rot[3], rot[0], rot[1], rot[2]]
-                        kf = fc.keyframe_points.insert(float(fps * frame + 1), blender_quat[quat_idx])
-                        kf.interpolation = 'BEZIER'
-        
-        # Get position keyframes
-        if bone_idx in anim_data.positions:
-            positions = anim_data.positions[bone_idx]
-            if positions:
-                for pos_idx in range(3):
-                    fc = action.fcurves.new(
-                        data_path=f'pose.bones["{bone_name}"].location',
-                        index=pos_idx
-                    )
-                    fc.group = actiongroup
-                    
-                    for frame, pos in positions.items():
-                        kf = fc.keyframe_points.insert(float(fps * frame + 1), pos[pos_idx])
-                        kf.interpolation = 'LINEAR'
-        
-        # Get scale keyframes
-        if bone_idx in anim_data.scales:
-            scales = anim_data.scales[bone_idx]
-            if scales:
-                for scale_idx in range(3):
-                    fc = action.fcurves.new(
-                        data_path=f'pose.bones["{bone_name}"].scale',
-                        index=scale_idx
-                    )
-                    fc.group = actiongroup
-                    
-                    for frame, scl in scales.items():
-                        kf = fc.keyframe_points.insert(float(fps * frame + 1), scl[scale_idx])
-                        kf.interpolation = 'LINEAR'
-    
-    # Create NLA track
-    track = armature_obj.animation_data.nla_tracks.new()
-    track.name = anim_name
-    track.mute = True
-    
-    start_frame = int(action.frame_range[0]) if action.frame_range[0] > 0 else 1
-    nla_strip = track.strips.new(action.name, start_frame, action)
-    nla_strip.scale = 24.0 / anim_data.playback_rate if anim_data.playback_rate > 0 else 1.0
-    nla_strip.blend_type = 'COMBINE'
 
 def export_geom(collection):
+    armatures = [obj for obj in collection.objects if obj.type == "ARMATURE"]
+    if not armatures:
+        raise ValueError(f"Collection '{collection.name}' needs an armature to export a DSTS model.")
+
+    model_properties = ("unknown_0x10", "unknown_0x30", "unknown_0x34", "CLUT")
+    missing = [name for name in model_properties if name not in collection]
+    if missing:
+        raise ValueError(f"Collection '{collection.name}' is missing DSTS model data ({', '.join(missing)}).")
+
+    mesh_objects = [obj for obj in collection.objects if obj.type == "MESH"]
+    for obj in mesh_objects:
+        if not obj.data.materials or not obj.data.materials[0]:
+            raise ValueError(f"Assign a DSTS material to the first material slot of mesh '{obj.name}'.")
+
     geom = dsts_formats.Geom()
 
     geom.unknown_0x10 = collection["unknown_0x10"]
     geom.unknown_0x30 = collection["unknown_0x30"]
     geom.unknown_0x34 = collection["unknown_0x34"]
 
-    geom.clut = base64.b64decode(bytes(collection["CLUT"], "ascii"))
-
-    armatures = [o for o in collection.objects if o.type == "ARMATURE"]
-    if not armatures:
-        self.report({'ERROR'}, "No armature found in collection")
-        return {'CANCELLED'}
+    try:
+        geom.clut = base64.b64decode(collection["CLUT"], validate=True)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Collection '{collection.name}' has invalid DSTS color lookup data (CLUT).") from error
 
     geom.skeleton = skeleton.export_skeleton(armatures[0])
 
     name_to_mat = {}
-    for mat in {o.data.materials[0] for o in collection.objects if o.type == "MESH"}:
-        mat_data = material.export_material(mat)
+    for mat in dict.fromkeys(obj.data.materials[0] for obj in mesh_objects):
+        try:
+            mat_data = material.export_material(mat)
+        except (AttributeError, KeyError, StopIteration) as error:
+            raise ValueError(f"Material '{mat.name}' is missing DSTS shader data.") from error
         geom.materials.append(mat_data)
         name_to_mat[mat_data.name] = mat_data
 
-    for obj in [o for o in collection.objects if o.type == "MESH"]:
+    for obj in mesh_objects:
         mesh_out = mesh.export_mesh_object(obj, geom.skeleton)
         mat_name = obj.data.materials[0].name
         mesh_out.material = name_to_mat[mat_name]
         geom.meshes.append(mesh_out)
 
     for obj in [*geom.skeleton.bones] + [*geom.materials] + [*geom.meshes]:
-        obj.name = re.sub("(\.[0-9]{3})?$", "", obj.name)
+        obj.name = re.sub(r"\.[0-9]{3}$", "", obj.name)
 
     return geom
 
 
-def export_textures(collection, output_dir, as_png=False):
+def export_geom_files(collection, filepath):
+    """Serialize the model and name list before updating the destination files."""
+    output = Path(filepath)
+    if output.suffix.lower() != ".geom":
+        raise ValueError("Choose a .geom output file.")
+
+    geom = export_geom(collection)
+    name_list = output.with_suffix(".nlst")
+    with TemporaryDirectory(prefix=".dsts-", dir=output.parent) as directory:
+        staged_model = Path(directory) / output.name
+        staged_names = Path(directory) / name_list.name
+        geom.to_file(str(staged_model))
+        staged_names.write_bytes(write_nlst(geom).encode("utf-8"))
+
+        previous_names = staged_names.with_suffix(".backup")
+        if name_list.exists():
+            shutil.copy2(name_list, previous_names)
+        staged_names.replace(name_list)
+        try:
+            staged_model.replace(output)
+        except OSError:
+            if previous_names.exists():
+                previous_names.replace(name_list)
+            else:
+                name_list.unlink()
+            raise
+    return name_list
+
+
+def export_textures(collection, output_dir, as_png=False, *, on_warning=None):
     """
     Export all textures used by materials in the collection.
     
@@ -257,14 +213,22 @@ def export_textures(collection, output_dir, as_png=False):
         collection: The Blender collection containing meshes with materials
         output_dir: Base output directory
         as_png: If True, export as PNG files; otherwise export as DDS/IMG
+        on_warning: Optional callback for directory or image write errors
     
     Returns a list of exported texture names.
     """
-    import numpy as np
-    
-    # Create images folder
+    def warn(message):
+        if on_warning is None:
+            print(f"[DSTS] Warning: {message}")
+        else:
+            on_warning(message)
+
     images_dir = os.path.join(output_dir, "images")
-    os.makedirs(images_dir, exist_ok=True)
+    try:
+        os.makedirs(images_dir, exist_ok=True)
+    except OSError as error:
+        warn(f"Could not create texture folder '{images_dir}': {error}")
+        return []
     
     exported = []
     processed_images = set()
@@ -302,8 +266,8 @@ def export_textures(collection, output_dir, as_png=False):
                                     output_path = os.path.join(images_dir, tex_name + ".img")
                                     export_image_as_dds(img, output_path)
                                 exported.append(tex_name)
-                            except Exception as e:
-                                print(f"[DSTS] Warning: Failed to export texture {tex_name}: {e}")
+                            except Exception as error:
+                                warn(f"Failed to export texture '{tex_name}': {error}")
     
     return exported
 

@@ -5,7 +5,6 @@ Combines geom import/export with animation import/export support.
 
 import bpy
 import os
-import re
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from bpy.props import StringProperty, EnumProperty, BoolProperty
 from bpy.types import Operator
@@ -13,7 +12,7 @@ from bpy.types import Operator
 bl_info = {
     "name": "DSTS Unified (Digimon Time Stranger)",
     "author": "Nymic_Razor, Pherakki (Animation), Combined by Assistant",
-    "version": (1, 0, 0),
+    "version": (1, 0, 1),
     "blender": (4, 5, 0),
     "category": "Import-Export",
     "description": "Import/Export .geom and .anim files for Digimon Time Stranger",
@@ -62,15 +61,20 @@ class DSTS_OT_GeomImport(Operator, ImportHelper):
         row.prop(self, "images_path")
 
     def execute(self, context):
-        from .src.geom import import_geom
-        
         # Determine images path
         if self.use_custom_images_path and self.images_path:
             images_folder = bpy.path.abspath(self.images_path)
         else:
             images_folder = None  # Use default (geom_folder/images)
-        
-        imported_collection = import_geom(context, self.filepath, images_folder)
+
+        try:
+            from .src.geom import import_geom
+
+            imported_collection = import_geom(context, self.filepath, images_folder)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, f"Model import failed. {error}")
+            return {'CANCELLED'}
+
         self.report({'INFO'}, f"Imported: {imported_collection.name}")
         return {'FINISHED'}
 
@@ -120,33 +124,34 @@ class DSTS_OT_GeomExport(Operator, ExportHelper):
         row.prop(self, "export_textures_as_png")
 
     def execute(self, context):
-        from .src.geom import export_geom, export_textures
-        from .src.nlst import write_nlst
-        
         collection = bpy.data.collections.get(self.collection_name)
         if not collection:
             self.report({'ERROR'}, f"Collection '{self.collection_name}' not found")
             return {'CANCELLED'}
 
-        geom = export_geom(collection)
-        geom.to_file(self.filepath)
+        try:
+            from .src.geom import export_geom_files, export_textures
 
-        # Write nlst file
-        with open(os.path.splitext(self.filepath)[0] + ".nlst", "wb") as f:
-            f.write(write_nlst(geom).encode("utf-8"))
-        
+            export_geom_files(collection, self.filepath)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, f"Model export failed. {error}")
+            return {'CANCELLED'}
+
         # Export textures if enabled
         if self.export_textures:
             output_dir = os.path.dirname(self.filepath)
-            exported_textures = export_textures(collection, output_dir, as_png=self.export_textures_as_png)
+            exported_textures = export_textures(
+                collection,
+                output_dir,
+                as_png=self.export_textures_as_png,
+                on_warning=lambda message: self.report({'WARNING'}, message),
+            )
             if exported_textures:
                 fmt = "PNG" if self.export_textures_as_png else "IMG"
                 self.report({'INFO'}, f"Exported: {self.filepath} + {len(exported_textures)} {fmt} texture(s)")
-            else:
-                self.report({'INFO'}, f"Exported: {self.filepath} (no textures found)")
-        else:
-            self.report({'INFO'}, f"Exported: {self.filepath}")
-        
+                return {'FINISHED'}
+
+        self.report({'INFO'}, f"Exported: {self.filepath}")
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -185,9 +190,9 @@ def fetch_nla_tracks(self, context):
     
     track_list = []
     for track in armature_obj.animation_data.nla_tracks:
-        if not track.mute and track.strips:
+        if track.strips:
             track_list.append((track.name, track.name, track.name, "ACTION", len(track_list)))
-    return tuple(track_list) if track_list else (("NONE", "No Active Tracks", "", "ERROR", 0),)
+    return tuple(track_list) if track_list else (("NONE", "No Tracks With Strips", "", "ERROR", 0),)
 
 
 class DSTS_OT_AnimImport(Operator, ImportHelper):
@@ -202,7 +207,11 @@ class DSTS_OT_AnimImport(Operator, ImportHelper):
         options={'HIDDEN'}
     )
 
-    files: bpy.props.CollectionProperty(type=bpy.types.PropertyGroup)
+    files: bpy.props.CollectionProperty(
+        type=bpy.types.OperatorFileListElement,
+        options={'HIDDEN', 'SKIP_SAVE'},
+    )
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
 
     armature_name: EnumProperty(
         items=fetch_armatures,
@@ -216,120 +225,34 @@ class DSTS_OT_AnimImport(Operator, ImportHelper):
         layout.prop(self, "armature_name")
 
     def execute(self, context):
-        from .src.anim import AnimFileHundredLine
-        from .src.anim.BinaryHundredLine import AnimFileBinary as AnimFileBinaryHundredLine
-        from mathutils import Quaternion
-        
-        if self.armature_name == "NONE":
-            self.report({'ERROR'}, "No armature selected")
-            return {'CANCELLED'}
-        
-        armature_obj = bpy.data.objects.get(self.armature_name)
-        if not armature_obj or armature_obj.type != "ARMATURE":
-            self.report({'ERROR'}, f"Armature '{self.armature_name}' not found")
-            return {'CANCELLED'}
-        
-        folder = os.path.dirname(self.filepath)
-        
-        for f in self.files:
-            filepath = os.path.join(folder, f.name)
-            anim_name = os.path.splitext(f.name)[0]
-            
-            try:
-                # Load animation file
-                ab = AnimFileBinaryHundredLine()
-                ab.read(filepath)
-                anim_data = AnimFileHundredLine.from_binary(ab)
-                
-                # Import animation to NLA track
-                self._import_animation(armature_obj, anim_name, anim_data)
-                
-            except Exception as e:
-                self.report({'WARNING'}, f"Failed to import {f.name}: {str(e)}")
-                continue
-        
-        self.report({'INFO'}, f"Imported {len(self.files)} animation(s)")
-        return {'FINISHED'}
+        from .src.anim.nla import import_animation
 
-    def _import_animation(self, armature_obj, anim_name, anim_data):
-        """Import animation data to Blender NLA track"""
-        from mathutils import Quaternion
-        
-        bone_names = [b.name for b in armature_obj.data.bones]
-        
-        # Create action
-        action = bpy.data.actions.new(anim_name)
-        
-        # Ensure animation data exists
-        if not armature_obj.animation_data:
-            armature_obj.animation_data_create()
-        
-        fps = 1  # Animation frames to Blender frames ratio
-        
-        # Process each bone
-        for bone_idx, bone_name in enumerate(bone_names):
-            if bone_idx >= anim_data.bone_count:
-                break
-            
-            actiongroup = action.groups.new(bone_name)
-            
-            # Get rotation keyframes
-            if bone_idx in anim_data.rotations:
-                rotations = anim_data.rotations[bone_idx]
-                if rotations:
-                    # Create fcurves for quaternion
-                    for quat_idx in range(4):
-                        fc = action.fcurves.new(
-                            data_path=f'pose.bones["{bone_name}"].rotation_quaternion',
-                            index=quat_idx
-                        )
-                        fc.group = actiongroup
-                        
-                        for frame, rot in rotations.items():
-                            # Convert from DSCS format [x,y,z,w] to Blender [w,x,y,z]
-                            blender_quat = [rot[3], rot[0], rot[1], rot[2]]
-                            kf = fc.keyframe_points.insert(float(fps * frame + 1), blender_quat[quat_idx])
-                            kf.interpolation = 'BEZIER'
-            
-            # Get position keyframes
-            if bone_idx in anim_data.positions:
-                positions = anim_data.positions[bone_idx]
-                if positions:
-                    for pos_idx in range(3):
-                        fc = action.fcurves.new(
-                            data_path=f'pose.bones["{bone_name}"].location',
-                            index=pos_idx
-                        )
-                        fc.group = actiongroup
-                        
-                        for frame, pos in positions.items():
-                            kf = fc.keyframe_points.insert(float(fps * frame + 1), pos[pos_idx])
-                            kf.interpolation = 'LINEAR'
-            
-            # Get scale keyframes
-            if bone_idx in anim_data.scales:
-                scales = anim_data.scales[bone_idx]
-                if scales:
-                    for scale_idx in range(3):
-                        fc = action.fcurves.new(
-                            data_path=f'pose.bones["{bone_name}"].scale',
-                            index=scale_idx
-                        )
-                        fc.group = actiongroup
-                        
-                        for frame, scl in scales.items():
-                            kf = fc.keyframe_points.insert(float(fps * frame + 1), scl[scale_idx])
-                            kf.interpolation = 'LINEAR'
-        
-        # Create NLA track
-        track = armature_obj.animation_data.nla_tracks.new()
-        track.name = anim_name
-        track.mute = True
-        
-        start_frame = int(action.frame_range[0]) if action.frame_range[0] > 0 else 1
-        nla_strip = track.strips.new(action.name, start_frame, action)
-        nla_strip.scale = 24.0 / anim_data.playback_rate if anim_data.playback_rate > 0 else 1.0
-        nla_strip.blend_type = 'COMBINE'
+        armature = bpy.data.objects.get(self.armature_name)
+        if armature is None or armature.type != "ARMATURE":
+            self.report({'ERROR'}, "Select an armature to import animations")
+            return {'CANCELLED'}
+
+        filepath = bpy.path.abspath(self.filepath) if self.filepath else ""
+        folder = bpy.path.abspath(self.directory) if self.directory else os.path.dirname(filepath)
+        paths = [os.path.join(folder, entry.name) for entry in self.files]
+        if not paths and filepath:
+            paths = [filepath]
+        if not paths:
+            self.report({'WARNING'}, "Select at least one .anim file")
+            return {'CANCELLED'}
+
+        imported = 0
+        for path in paths:
+            try:
+                import_animation(path, armature)
+                imported += 1
+            except Exception as error:
+                self.report({'WARNING'}, f"Could not import {os.path.basename(path)}: {error}")
+
+        if not imported:
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Imported {imported} of {len(paths)} animation(s)")
+        return {'FINISHED'}
 
 
 class DSTS_OT_AnimExport(Operator, ExportHelper):
@@ -362,110 +285,29 @@ class DSTS_OT_AnimExport(Operator, ExportHelper):
         layout.prop(self, "nla_track_name")
 
     def execute(self, context):
-        from .src.anim import AnimFileHundredLine
-        
-        if self.armature_name == "NONE":
-            self.report({'ERROR'}, "No armature selected")
+        from .src.anim.nla import export_animation
+
+        armature = bpy.data.objects.get(self.armature_name)
+        if armature is None or armature.type != "ARMATURE":
+            self.report({'ERROR'}, "Select an armature to export an animation")
             return {'CANCELLED'}
-        
-        armature_obj = bpy.data.objects.get(self.armature_name)
-        if not armature_obj or armature_obj.type != "ARMATURE":
-            self.report({'ERROR'}, f"Armature '{self.armature_name}' not found")
+
+        track = armature.animation_data and armature.animation_data.nla_tracks.get(self.nla_track_name)
+        if track is None or not track.strips:
+            self.report({'ERROR'}, "Select an NLA track with an action")
             return {'CANCELLED'}
-        
-        if not armature_obj.animation_data:
-            self.report({'ERROR'}, "Armature has no animation data")
+
+        if not self.filepath:
+            self.report({'ERROR'}, "Choose a path for the .anim file")
             return {'CANCELLED'}
-        
-        # Find NLA track
-        nla_track = None
-        for track in armature_obj.animation_data.nla_tracks:
-            if track.name == self.nla_track_name:
-                nla_track = track
-                break
-        
-        if not nla_track or not nla_track.strips:
-            self.report({'ERROR'}, f"NLA track '{self.nla_track_name}' not found or empty")
-            return {'CANCELLED'}
-        
-        # Get action from strip
-        nla_strip = nla_track.strips[0]
-        action = nla_strip.action
-        if not action:
-            self.report({'ERROR'}, "NLA strip has no action")
-            return {'CANCELLED'}
-        
-        bone_names = [b.name for b in armature_obj.data.bones]
-        
-        # Create animation file
-        anim_file = AnimFileHundredLine()
-        anim_file.playback_rate = 24.0 / nla_strip.scale if nla_strip.scale > 0 else 30.0
-        anim_file.bone_count = len(bone_names)
-        anim_file.float_channel_count = 0
-        anim_file.bone_blend_factors = [255] * anim_file.bone_count
-        anim_file.float_channel_blend_factors = []
-        
-        # Initialize data structures
-        for bone_idx in range(anim_file.bone_count):
-            anim_file.rotations[bone_idx] = {}
-            anim_file.positions[bone_idx] = {}
-            anim_file.scales[bone_idx] = {}
-        
-        action_frame_start = int(action.frame_range[0]) if action.frame_range else 1
-        
-        # Extract fcurves from action
-        for fcurve in action.fcurves:
-            data_path = fcurve.data_path
-            
-            # Parse bone name from data path
-            if 'pose.bones["' in data_path:
-                bone_name = data_path.split('pose.bones["')[1].split('"]')[0]
-                if bone_name not in bone_names:
-                    continue
-                bone_idx = bone_names.index(bone_name)
-                
-                # Determine transform type
-                if 'rotation_quaternion' in data_path:
-                    for kf in fcurve.keyframe_points:
-                        frame_anim = int(kf.co[0]) - action_frame_start
-                        if frame_anim < 0:
-                            continue
-                        if frame_anim not in anim_file.rotations[bone_idx]:
-                            anim_file.rotations[bone_idx][frame_anim] = [0, 0, 0, 1]
-                        
-                        # Convert Blender [w,x,y,z] to DSCS [x,y,z,w]
-                        quat_component = fcurve.array_index
-                        if quat_component == 0:  # w -> [3]
-                            anim_file.rotations[bone_idx][frame_anim][3] = kf.co[1]
-                        else:  # x,y,z -> [0,1,2]
-                            anim_file.rotations[bone_idx][frame_anim][quat_component - 1] = kf.co[1]
-                
-                elif 'location' in data_path:
-                    for kf in fcurve.keyframe_points:
-                        frame_anim = int(kf.co[0]) - action_frame_start
-                        if frame_anim < 0:
-                            continue
-                        if frame_anim not in anim_file.positions[bone_idx]:
-                            anim_file.positions[bone_idx][frame_anim] = [0, 0, 0]
-                        anim_file.positions[bone_idx][frame_anim][fcurve.array_index] = kf.co[1]
-                
-                elif 'scale' in data_path:
-                    for kf in fcurve.keyframe_points:
-                        frame_anim = int(kf.co[0]) - action_frame_start
-                        if frame_anim < 0:
-                            continue
-                        if frame_anim not in anim_file.scales[bone_idx]:
-                            anim_file.scales[bone_idx][frame_anim] = [1, 1, 1]
-                        anim_file.scales[bone_idx][frame_anim][fcurve.array_index] = kf.co[1]
-        
-        # Write animation file
+        filepath = bpy.path.abspath(self.filepath)
         try:
-            anim_file.to_file(self.filepath)
-            self.report({'INFO'}, f"Exported animation to {self.filepath}")
-        except Exception as e:
-            self.report({'ERROR'}, f"Failed to export: {str(e)}")
+            export_animation(filepath, armature, track)
+        except Exception as error:
+            self.report({'ERROR'}, f"Could not export {track.name}: {error}")
             return {'CANCELLED'}
-        
+
+        self.report({'INFO'}, f"Exported animation to {filepath}")
         return {'FINISHED'}
 
 
@@ -503,114 +345,25 @@ class DSTS_OT_AnimExportAll(Operator):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        from .src.anim import AnimFileHundredLine
-        
-        if self.armature_name == "NONE":
-            self.report({'ERROR'}, "No armature selected")
+        from .src.anim.nla import export_animation_tracks
+
+        armature = bpy.data.objects.get(self.armature_name)
+        if armature is None or armature.type != "ARMATURE":
+            self.report({'ERROR'}, "Select an armature to export animations")
             return {'CANCELLED'}
-        
-        armature_obj = bpy.data.objects.get(self.armature_name)
-        if not armature_obj or armature_obj.type != "ARMATURE":
-            self.report({'ERROR'}, f"Armature '{self.armature_name}' not found")
+
+        if not self.directory:
+            self.report({'ERROR'}, "Choose a folder for the .anim files")
             return {'CANCELLED'}
-        
-        if not armature_obj.animation_data or not armature_obj.animation_data.nla_tracks:
-            self.report({'ERROR'}, "Armature has no NLA tracks")
+        directory = bpy.path.abspath(self.directory)
+        exported, failures = export_animation_tracks(directory, armature, skip_muted=self.skip_muted)
+        for failure in failures:
+            self.report({'WARNING'}, f"Could not export {failure}")
+        if not exported:
+            if not failures:
+                self.report({'WARNING'}, "No animations to export")
             return {'CANCELLED'}
-        
-        bone_names = [b.name for b in armature_obj.data.bones]
-        exported_count = 0
-        failed_count = 0
-        
-        for nla_track in armature_obj.animation_data.nla_tracks:
-            # Skip muted tracks if option is enabled
-            if self.skip_muted and nla_track.mute:
-                continue
-            
-            if not nla_track.strips:
-                continue
-            
-            nla_strip = nla_track.strips[0]
-            action = nla_strip.action
-            if not action:
-                continue
-            
-            # Create animation file
-            anim_file = AnimFileHundredLine()
-            anim_file.playback_rate = 24.0 / nla_strip.scale if nla_strip.scale > 0 else 30.0
-            anim_file.bone_count = len(bone_names)
-            anim_file.float_channel_count = 0
-            anim_file.bone_blend_factors = [255] * anim_file.bone_count
-            anim_file.float_channel_blend_factors = []
-            
-            # Initialize data structures
-            for bone_idx in range(anim_file.bone_count):
-                anim_file.rotations[bone_idx] = {}
-                anim_file.positions[bone_idx] = {}
-                anim_file.scales[bone_idx] = {}
-            
-            action_frame_start = int(action.frame_range[0]) if action.frame_range else 1
-            
-            # Extract fcurves from action
-            for fcurve in action.fcurves:
-                data_path = fcurve.data_path
-                
-                if 'pose.bones["' in data_path:
-                    bone_name = data_path.split('pose.bones["')[1].split('"]')[0]
-                    if bone_name not in bone_names:
-                        continue
-                    bone_idx = bone_names.index(bone_name)
-                    
-                    if 'rotation_quaternion' in data_path:
-                        for kf in fcurve.keyframe_points:
-                            frame_anim = int(kf.co[0]) - action_frame_start
-                            if frame_anim < 0:
-                                continue
-                            if frame_anim not in anim_file.rotations[bone_idx]:
-                                anim_file.rotations[bone_idx][frame_anim] = [0, 0, 0, 1]
-                            
-                            quat_component = fcurve.array_index
-                            if quat_component == 0:
-                                anim_file.rotations[bone_idx][frame_anim][3] = kf.co[1]
-                            else:
-                                anim_file.rotations[bone_idx][frame_anim][quat_component - 1] = kf.co[1]
-                    
-                    elif 'location' in data_path:
-                        for kf in fcurve.keyframe_points:
-                            frame_anim = int(kf.co[0]) - action_frame_start
-                            if frame_anim < 0:
-                                continue
-                            if frame_anim not in anim_file.positions[bone_idx]:
-                                anim_file.positions[bone_idx][frame_anim] = [0, 0, 0]
-                            anim_file.positions[bone_idx][frame_anim][fcurve.array_index] = kf.co[1]
-                    
-                    elif 'scale' in data_path:
-                        for kf in fcurve.keyframe_points:
-                            frame_anim = int(kf.co[0]) - action_frame_start
-                            if frame_anim < 0:
-                                continue
-                            if frame_anim not in anim_file.scales[bone_idx]:
-                                anim_file.scales[bone_idx][frame_anim] = [1, 1, 1]
-                            anim_file.scales[bone_idx][frame_anim][fcurve.array_index] = kf.co[1]
-            
-            # Write animation file
-            filepath = os.path.join(self.directory, nla_track.name + ".anim")
-            try:
-                anim_file.to_file(filepath)
-                exported_count += 1
-            except Exception as e:
-                print(f"[DSTS] Failed to export {nla_track.name}: {e}")
-                failed_count += 1
-        
-        if exported_count > 0:
-            self.report({'INFO'}, f"Exported {exported_count} animation(s) to {self.directory}")
-        if failed_count > 0:
-            self.report({'WARNING'}, f"Failed to export {failed_count} animation(s)")
-        
-        if exported_count == 0 and failed_count == 0:
-            self.report({'WARNING'}, "No animations to export")
-            return {'CANCELLED'}
-        
+        self.report({'INFO'}, f"Exported {exported} animation(s) to {directory}")
         return {'FINISHED'}
 
 
@@ -656,112 +409,38 @@ class DSTS_OT_ExportAll(Operator, ExportHelper):
         layout.label(text="  • All animations (.anim)")
 
     def execute(self, context):
-        from .src.geom import export_geom, export_textures
-        from .src.nlst import write_nlst
-        from .src.anim import AnimFileHundredLine
-        
         collection = bpy.data.collections.get(self.collection_name)
         if not collection:
             self.report({'ERROR'}, f"Collection '{self.collection_name}' not found")
             return {'CANCELLED'}
         
         output_dir = os.path.dirname(self.filepath)
-        base_name = os.path.splitext(os.path.basename(self.filepath))[0]
-        
-        # --- Export Geom ---
-        geom = export_geom(collection)
-        geom.to_file(self.filepath)
-        
-        # --- Export NLST ---
-        nlst_path = os.path.splitext(self.filepath)[0] + ".nlst"
-        with open(nlst_path, "wb") as f:
-            f.write(write_nlst(geom).encode("utf-8"))
+
+        try:
+            from .src.geom import export_geom_files, export_textures
+
+            nlst_path = export_geom_files(collection, self.filepath)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            self.report({'ERROR'}, f"Model export failed. {error}")
+            return {'CANCELLED'}
         
         # --- Export Textures ---
-        exported_textures = export_textures(collection, output_dir, as_png=self.export_textures_as_png)
+        exported_textures = export_textures(
+            collection,
+            output_dir,
+            as_png=self.export_textures_as_png,
+            on_warning=lambda message: self.report({'WARNING'}, message),
+        )
         
-        # --- Export All Animations ---
-        armatures = [o for o in collection.objects if o.type == "ARMATURE"]
+        from .src.anim.nla import export_animation_tracks
+
+        armature = next((obj for obj in collection.objects if obj.type == "ARMATURE"), None)
         exported_anims = 0
-        
-        if armatures:
-            armature_obj = armatures[0]
-            if armature_obj.animation_data and armature_obj.animation_data.nla_tracks:
-                bone_names = [b.name for b in armature_obj.data.bones]
-                
-                for nla_track in armature_obj.animation_data.nla_tracks:
-                    if not nla_track.strips:
-                        continue
-                    
-                    nla_strip = nla_track.strips[0]
-                    action = nla_strip.action
-                    if not action:
-                        continue
-                    
-                    # Create animation file
-                    anim_file = AnimFileHundredLine()
-                    anim_file.playback_rate = 24.0 / nla_strip.scale if nla_strip.scale > 0 else 30.0
-                    anim_file.bone_count = len(bone_names)
-                    anim_file.float_channel_count = 0
-                    anim_file.bone_blend_factors = [255] * anim_file.bone_count
-                    anim_file.float_channel_blend_factors = []
-                    
-                    for bone_idx in range(anim_file.bone_count):
-                        anim_file.rotations[bone_idx] = {}
-                        anim_file.positions[bone_idx] = {}
-                        anim_file.scales[bone_idx] = {}
-                    
-                    action_frame_start = int(action.frame_range[0]) if action.frame_range else 1
-                    
-                    for fcurve in action.fcurves:
-                        data_path = fcurve.data_path
-                        
-                        if 'pose.bones["' in data_path:
-                            bone_name = data_path.split('pose.bones["')[1].split('"]')[0]
-                            if bone_name not in bone_names:
-                                continue
-                            bone_idx = bone_names.index(bone_name)
-                            
-                            if 'rotation_quaternion' in data_path:
-                                for kf in fcurve.keyframe_points:
-                                    frame_anim = int(kf.co[0]) - action_frame_start
-                                    if frame_anim < 0:
-                                        continue
-                                    if frame_anim not in anim_file.rotations[bone_idx]:
-                                        anim_file.rotations[bone_idx][frame_anim] = [0, 0, 0, 1]
-                                    
-                                    quat_component = fcurve.array_index
-                                    if quat_component == 0:
-                                        anim_file.rotations[bone_idx][frame_anim][3] = kf.co[1]
-                                    else:
-                                        anim_file.rotations[bone_idx][frame_anim][quat_component - 1] = kf.co[1]
-                            
-                            elif 'location' in data_path:
-                                for kf in fcurve.keyframe_points:
-                                    frame_anim = int(kf.co[0]) - action_frame_start
-                                    if frame_anim < 0:
-                                        continue
-                                    if frame_anim not in anim_file.positions[bone_idx]:
-                                        anim_file.positions[bone_idx][frame_anim] = [0, 0, 0]
-                                    anim_file.positions[bone_idx][frame_anim][fcurve.array_index] = kf.co[1]
-                            
-                            elif 'scale' in data_path:
-                                for kf in fcurve.keyframe_points:
-                                    frame_anim = int(kf.co[0]) - action_frame_start
-                                    if frame_anim < 0:
-                                        continue
-                                    if frame_anim not in anim_file.scales[bone_idx]:
-                                        anim_file.scales[bone_idx][frame_anim] = [1, 1, 1]
-                                    anim_file.scales[bone_idx][frame_anim][fcurve.array_index] = kf.co[1]
-                    
-                    # Write animation file
-                    anim_path = os.path.join(output_dir, nla_track.name + ".anim")
-                    try:
-                        anim_file.to_file(anim_path)
-                        exported_anims += 1
-                    except Exception as e:
-                        print(f"[DSTS] Failed to export animation {nla_track.name}: {e}")
-        
+        if armature is not None:
+            exported_anims, failures = export_animation_tracks(output_dir, armature)
+            for failure in failures:
+                self.report({'WARNING'}, f"Could not export {failure}")
+
         # Report results
         results = [f"Geom: {self.filepath}"]
         results.append(f"NLST: {nlst_path}")
