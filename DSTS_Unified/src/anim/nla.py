@@ -2,11 +2,14 @@
 
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 import bpy
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 
+from ..camera import ABSOLUTE_CAMERA_POSE, convert_camera_keys
+from ..float_targets import FLOAT_CHANNEL_TARGETS_PROPERTY
 from . import AnimFileBinaryHundredLine, AnimFileHundredLine
 
 
@@ -15,6 +18,21 @@ TRANSFORMS = (
     ("location", "positions", (0, 1, 2), (0, 0, 0), 'LINEAR'),
     ("scale", "scales", (0, 1, 2), (1, 1, 1), 'LINEAR'),
 )
+FLOAT_CHANNEL_GROUP = "DSTS Float Channels"
+FLOAT_CHANNEL_PREFIX = "DSTS Float Channel "
+FLOAT_CHANNEL_PATH = re.compile(r'\["DSTS Float Channel (0|[1-9][0-9]{0,4})"\]')
+
+
+def _add_curve(channelbag, group, path, index, keyframes, interpolation):
+    curve = channelbag.fcurves.new(path, index=index)
+    curve.group = group
+    coordinates = [coordinate for frame, value in keyframes for coordinate in (frame + 1, value)]
+    points = curve.keyframe_points
+    points.add(len(coordinates) // 2)
+    points.foreach_set("co", coordinates)
+    for point in points:
+        point.interpolation = interpolation
+    curve.update()
 
 
 def import_animation(filepath, armature):
@@ -24,6 +42,8 @@ def import_animation(filepath, armature):
     name = Path(filepath).stem
     action = bpy.data.actions.new(name)
     track = None
+    created_properties = []
+    camera_bones = set()
     try:
         slot = action.slots.new('OBJECT', armature.name)
         layer = action.layers.new("Animation")
@@ -36,24 +56,52 @@ def import_animation(filepath, armature):
                 keyframes = getattr(animation, channel).get(bone_index)
                 if not keyframes:
                     continue
+                if bone.get(ABSOLUTE_CAMERA_POSE) and channel in ('positions', 'rotations'):
+                    keyframes = convert_camera_keys(bone, channel, keyframes)
+                    camera_bones.add(bone_index)
                 group = channelbag.groups.get(bone.name) or channelbag.groups.new(bone.name)
                 path = pose_bone.path_from_id(property_name)
                 for index, component in enumerate(components):
-                    curve = channelbag.fcurves.new(path, index=index)
-                    curve.group = group
-                    points = curve.keyframe_points
-                    points.add(len(keyframes))
-                    points.foreach_set("co", [
-                        coordinate
-                        for frame, value in keyframes.items()
-                        for coordinate in (frame + 1, value[component])
-                    ])
-                    for point in points:
-                        point.interpolation = interpolation
-                    curve.update()
+                    samples = ((frame, value[component]) for frame, value in keyframes.items())
+                    _add_curve(channelbag, group, path, index, samples, interpolation)
+
+        float_channels = {index: keys for index, keys in animation.float_channels.items() if keys}
+        if float_channels:
+            group = channelbag.groups.get(FLOAT_CHANNEL_GROUP) or channelbag.groups.new(FLOAT_CHANNEL_GROUP)
+            targets = armature.get(FLOAT_CHANNEL_TARGETS_PROPERTY, {})
+            if not hasattr(targets, "get"):
+                targets = {}
+            for index, keyframes in float_channels.items():
+                property_name = f"{FLOAT_CHANNEL_PREFIX}{index}"
+                if property_name not in armature:
+                    armature[property_name] = 0.0
+                    created_properties.append(property_name)
+                    description = targets.get(str(index), f"DSTS animation float channel {index}")
+                    armature.id_properties_ui(property_name).update(description=description)
+                elif not isinstance(armature[property_name], float):
+                    raise ValueError(f"Armature property '{property_name}' must be a float")
+                path = f'["{property_name}"]'
+                _add_curve(channelbag, group, path, 0, keyframes.items(), 'LINEAR')
+
+        if animation.float_channel_count or float_channels or camera_bones:
+            action[FLOAT_CHANNEL_GROUP] = {
+                "slot": slot.handle,
+                "count": animation.float_channel_count,
+                "blend_factors": list(animation.float_channel_blend_factors),
+                "bone_count": animation.bone_count,
+                "bone_blend_factors": list(animation.bone_blend_factors),
+                "header_floats": list(animation.unknown_section),
+            }
+            if camera_bones:
+                action[FLOAT_CHANNEL_GROUP]["absolute_camera_bones"] = sorted(camera_bones)
 
         if not channelbag.fcurves:
             raise ValueError("No animation channels match the armature's bones")
+
+        if (float_channels or camera_bones) and animation.frame_end + 1 > action.frame_range[1]:
+            action.use_frame_range = True
+            action.frame_start = 1
+            action.frame_end = animation.frame_end + 1
 
         tracks = armature.animation_data_create().nla_tracks
         track = tracks.new()
@@ -68,7 +116,45 @@ def import_animation(filepath, armature):
         if track is not None:
             tracks.remove(track)
         bpy.data.actions.remove(action)
+        for property_name in created_properties:
+            del armature[property_name]
         raise
+
+
+def _export_float_channels(animation, curves, start, metadata):
+    for (path, array_index), curve in curves.items():
+        match = FLOAT_CHANNEL_PATH.fullmatch(path)
+        if match is None or array_index != 0:
+            continue
+        index = int(match[1])
+        if index >= 0xFFFF:
+            raise ValueError(f"Float channel index {index} is outside the .anim range")
+        samples = {
+            int(point.co[0]) - start: point.co[1]
+            for point in curve.keyframe_points
+            if int(point.co[0]) >= start
+        }
+        if samples:
+            animation.float_channels[index] = samples
+
+    needed = max(animation.float_channels, default=-1) + 1
+    animation.float_channel_count = max(needed, metadata.get("count", 0))
+    blend_factors = list(metadata.get("blend_factors", ()))
+    if blend_factors or not metadata:
+        animation.float_channel_blend_factors = blend_factors + [255] * (
+            animation.float_channel_count - len(blend_factors)
+        )
+
+    if metadata:
+        animation.unknown_section = list(metadata["header_floats"])
+        last_bone = max((*animation.rotations, *animation.positions, *animation.scales), default=-1)
+        source_bone_count = metadata["bone_count"]
+        if last_bone < source_bone_count:
+            animation.bone_count = source_bone_count
+        bone_masks = list(metadata["bone_blend_factors"])
+        animation.bone_blend_factors = (
+            bone_masks + [255] * (animation.bone_count - len(bone_masks)) if bone_masks else []
+        )
 
 
 def export_animation(filepath, armature, track):
@@ -85,15 +171,24 @@ def export_animation(filepath, armature, track):
     if not curves:
         raise ValueError("The NLA strip's action slot has no keyframes")
 
+    metadata = strip.action.get(FLOAT_CHANNEL_GROUP)
+    if not hasattr(metadata, "get") or metadata.get("slot") != strip.action_slot.handle:
+        metadata = {}
+    camera_bones = set(metadata.get("absolute_camera_bones", ()))
+    bones = armature.data.bones
+    if any(not 0 <= index < len(bones) or not bones[index].get(ABSOLUTE_CAMERA_POSE) or bones[index].parent
+           for index in camera_bones):
+        raise ValueError("Camera animation requires the original camera rig and root bones")
+
     if strip.action.use_frame_range:
         start = int(strip.action.frame_range[0])
     else:
         start = min(int(curve.range()[0]) for curve in curves.values())
     animation = AnimFileHundredLine()
     animation.playback_rate = 24.0 / strip.scale if strip.scale > 0 else 30.0
-    animation.bone_count = len(armature.data.bones)
+    animation.bone_count = len(bones)
     animation.bone_blend_factors = [255] * animation.bone_count
-    for bone_index, bone in enumerate(armature.data.bones):
+    for bone_index, bone in enumerate(bones):
         pose_bone = armature.pose.bones[bone.name]
         for property_name, channel, components, defaults, _ in TRANSFORMS:
             path = pose_bone.path_from_id(property_name)
@@ -114,10 +209,15 @@ def export_animation(filepath, armature, track):
                         values[component] = curve.evaluate(time)
                 samples[frame] = values
             if samples:
+                if bone_index in camera_bones and channel in ('positions', 'rotations'):
+                    samples = convert_camera_keys(bone, channel, samples, to_native=True)
                 getattr(animation, channel)[bone_index] = samples
 
-    if not (animation.rotations or animation.positions or animation.scales):
-        raise ValueError("No keyed bone locations, quaternion rotations, or scales found")
+    _export_float_channels(animation, curves, start, metadata)
+    if (animation.float_channel_count or camera_bones) and strip.action.use_frame_range:
+        animation.frame_end = max(0, int(strip.action.frame_range[1]) - start)
+    if not (animation.rotations or animation.positions or animation.scales or animation.float_channels):
+        raise ValueError("No keyed bone transforms or DSTS float channels found")
 
     filepath = Path(filepath)
     with TemporaryDirectory(dir=filepath.parent) as temporary:

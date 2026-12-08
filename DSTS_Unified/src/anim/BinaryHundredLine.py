@@ -257,10 +257,16 @@ class AnimFileBinary(DSCSSerializable):
             self.bone_masks = rw.rw_uint8s(self.bone_masks, self.bone_count)
             rw.align(rw.tell(), 4)
             rw.verify_stream_offset(self.bone_weights_offset + self.bone_weights_size, "Bone Blend Weights End", HEX32_formatter, self.bone_weights_size_marker)
-            
+
+        # Bone-only clips historically describe the final alignment as an empty float section.
+        include_float_section = bool(self.float_channel_masks) or (not self.float_channel_count and bool(self.bone_masks))
+        has_float_section = rw.section_exists(self.float_channel_weights_offset, include_float_section)
+        if has_float_section:
             rw.verify_stream_offset(self.float_channel_weights_offset, "Float Channel Blend Weights", HEX32_formatter, self.float_channel_weights_marker)
             self.float_channel_masks = rw.rw_uint8s(self.float_channel_masks, self.float_channel_count)
-            rw.align(rw.tell(), 0x10)
+
+        rw.align(rw.tell(), 0x10)
+        if has_float_section:
             rw.verify_stream_offset(self.float_channel_weights_offset + self.float_channel_weights_size, "Float Channel Blend Weights End", HEX32_formatter, self.float_channel_weights_size_marker)
 
     def rw_keyframe_chunk_data(self, rw):

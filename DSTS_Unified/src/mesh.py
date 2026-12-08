@@ -4,7 +4,8 @@ from mathutils import Matrix, Quaternion, Vector
 import math
 import json
 from . import dsts_formats
-from .. import data
+from .material import get_shader_data
+from ..external.blunger.interface.mesh.dataexport import extract_mesh_buffers
 
 # ----------------------------------------------------------
 # Optimization Helpers
@@ -251,161 +252,154 @@ def import_mesh_object(bl_mesh: dsts_formats.Mesh, armature_obj, materials_dict,
 
     return obj
 
-def export_mesh_object(mesh_obj, skeleton = None, coord_transform = Matrix.Rotation(math.radians(-90), 4, 'X')):
+def _mesh_array(collection, attribute, components, dtype=np.float32):
+    values = np.empty((len(collection), components), dtype=dtype)
+    collection.foreach_get(attribute, values.reshape(-1))
+    return values
+
+
+def _export_direction(values, rotation):
+    values = values @ rotation.T
+    lengths = np.linalg.norm(values, axis=1, keepdims=True)
+    lengths[lengths == 0] = 1
+    return values / lengths
+
+
+def _split_export_vertices(mesh, corner_attributes):
+    """Keep source indices and append one vertex for each additional corner variant."""
+    loop_vertices = _mesh_array(mesh.loops, "vertex_index", 1, np.int32).ravel()
+    loop_count = len(loop_vertices)
+    vertex_count = len(mesh.vertices)
+    first_loops = np.full(vertex_count, loop_count, dtype=np.int32)
+    np.minimum.at(first_loops, loop_vertices, np.arange(loop_count, dtype=np.int32))
+    first_loops[first_loops == loop_count] = -1
+
+    if all(np.array_equal(values, values[first_loops[loop_vertices]]) for values in corner_attributes):
+        return np.arange(vertex_count), first_loops, loop_vertices
+
+    keys = []
+    for values in corner_attributes:
+        values = np.ascontiguousarray(values).copy()
+        values[values == 0] = 0  # A signed zero does not define a seam.
+        keys.append(values.view(np.uint8))
+    packed_keys = np.concatenate(keys, axis=1)
+    buffers = extract_mesh_buffers(
+        mesh, lambda index, vertex: index, (map(bytes, packed_keys),),
+        lambda index, corner: index,
+    )
+    grouped_loops = np.empty(loop_count, dtype=np.int32)
+    for polygon, indices in zip(mesh.polygons, buffers.indices):
+        grouped_loops[polygon.loop_start:polygon.loop_start + polygon.loop_total] = indices
+
+    group_to_export = np.full(len(buffers.vertices), -1, dtype=np.int32)
+    extra_sources = []
+    extra_loops = []
+    for loop, group in enumerate(grouped_loops):
+        if group_to_export[group] >= 0:
+            continue
+        vertex = loop_vertices[loop]
+        if first_loops[vertex] == loop:
+            group_to_export[group] = vertex
+        else:
+            group_to_export[group] = vertex_count + len(extra_sources)
+            extra_sources.append(vertex)
+            extra_loops.append(loop)
+
+    sources = np.concatenate((np.arange(vertex_count, dtype=np.int32), np.array(extra_sources, dtype=np.int32)))
+    representatives = np.concatenate((first_loops, np.array(extra_loops, dtype=np.int32)))
+    return sources, representatives, group_to_export[grouped_loops]
+
+
+def _export_mesh_corners(mesh, positions, attribute_names, rotation):
+    mesh.calc_loop_triangles()
+    triangle_loops = _mesh_array(mesh.loop_triangles, "loops", 3, np.int32)
+    corner_attributes = {}
+    vertex_colors = None
+    normals = None
+    if "normal" in attribute_names:
+        normals = _mesh_array(mesh.corner_normals, "vector", 3)
+        corner_attributes["normal"] = _export_direction(normals, rotation).astype(np.float16)
+
+    for name in ("uv1", "uv2", "uv3"):
+        layer = mesh.uv_layers.get(name)
+        if name in attribute_names and layer is not None:
+            corner_attributes[name] = _mesh_array(layer.data, "uv", 2)
+
+    color = mesh.color_attributes.get("Color")
+    if "color" in attribute_names and color is not None:
+        values = _mesh_array(color.data, "color", 4)
+        values = np.clip(values * 255, 0, 255).astype(np.uint8)
+        if color.domain == "POINT":
+            vertex_colors = values
+        else:
+            corner_attributes["color"] = values
+
+    uv1 = mesh.uv_layers.get("uv1")
+    needs_tangents = "tangent" in attribute_names and uv1 is not None and len(mesh.loops) > 0
+    tangent_mesh = mesh
+    try:
+        if needs_tangents and any(polygon.loop_total > 4 for polygon in mesh.polygons):
+            # Use the same triangulation for tangent calculation and the exported indices.
+            triangle_vertices = _mesh_array(mesh.loop_triangles, "vertices", 3, np.int32)
+            tangent_mesh = bpy.data.meshes.new("DSTS Export Tangents")
+            tangent_mesh.from_pydata(positions, [], triangle_vertices)
+            order = triangle_loops.ravel()
+            temp_uv = tangent_mesh.uv_layers.new(name="uv1")
+            temp_uv.data.foreach_set("uv", _mesh_array(uv1.data, "uv", 2)[order].ravel())
+            if normals is None:
+                normals = _mesh_array(mesh.corner_normals, "vector", 3)
+            tangent_mesh.polygons.foreach_set("use_smooth", [True] * len(triangle_vertices))
+            tangent_mesh.normals_split_custom_set(normals[order])
+            corner_attributes = {name: values[order] for name, values in corner_attributes.items()}
+            triangle_loops = np.arange(len(order), dtype=np.int32).reshape(-1, 3)
+
+        if needs_tangents:
+            tangent_mesh.calc_tangents(uvmap="uv1")
+            tangents = _mesh_array(tangent_mesh.loops, "tangent", 3)
+            signs = _mesh_array(tangent_mesh.loops, "bitangent_sign", 1)
+            vectors = _export_direction(tangents, rotation)
+            corner_attributes["tangent"] = np.concatenate((vectors, signs), axis=1).astype(np.float16)
+
+        sources, representatives, corner_indices = _split_export_vertices(tangent_mesh, corner_attributes.values())
+        indices = corner_indices[triangle_loops].ravel()
+    finally:
+        if tangent_mesh != mesh:
+            bpy.data.meshes.remove(tangent_mesh)
+
+    # Loose vertices keep their original index and have no corner data.
+    has_corner = representatives >= 0
+    vertex_attributes = {}
+    for name, values in corner_attributes.items():
+        exported = np.zeros((len(sources), values.shape[1]), dtype=values.dtype)
+        exported[has_corner] = values[representatives[has_corner]]
+        vertex_attributes[name] = exported
+    if vertex_colors is not None:
+        vertex_attributes["color"] = vertex_colors[sources]
+    return sources, indices, vertex_attributes
+
+
+def export_mesh_object(mesh_obj, skeleton=None, coord_transform=Matrix.Rotation(math.radians(-90), 4, 'X')):
     mesh = mesh_obj.data
-    
-    # -- GEOMETRY --
-    positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", positions)
-    positions = positions.reshape(-1, 3)
+    data_node = get_shader_data(mesh.materials[0])
 
-    vertex_count = len(positions)
-
-    mat = np.array(coord_transform)
-    positions = positions @ mat[:3, :3].T + mat[:3, 3]
-
-    if vertex_count > 0xFFFF:
-        raise ValueError('Too many vertices')
-
-    indices = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
-    mesh.loop_triangles.foreach_get("vertices", indices)
-    
-    triangle_primitive = 1
+    transform = np.array(coord_transform)
+    positions = _mesh_array(mesh.vertices, "co", 3)
+    attribute_names = {attribute.atype for attribute in data_node.attributes}
+    sources, indices, vertex_attributes = _export_mesh_corners(mesh, positions, attribute_names, transform[:3, :3])
+    if len(sources) > 0xFFFF:
+        raise ValueError(f"Mesh '{mesh.name}' has too many vertices after preserving corner attributes (limit 65535).")
 
     mesh_out = dsts_formats.Mesh()
-    mesh_out.set_vertex_count(vertex_count)
-    mesh_out.set_position(positions)
+    mesh_out.set_vertex_count(len(sources))
+    mesh_out.set_position(positions[sources] @ transform[:3, :3].T + transform[:3, 3])
     mesh_out.indices = indices
-    mesh_out.primitive = triangle_primitive
+    mesh_out.primitive = 1
 
-    loop_index = np.empty(len(mesh.loops), dtype=np.int32)
-    mesh.loops.foreach_get("vertex_index", loop_index)
-    _, v_index = np.unique(loop_index, return_index=True)
-
-    # -- NORMALS --
-    if mesh.has_custom_normals:
-        loop_normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
-        mesh.loops.foreach_get("normal", loop_normals)
-        loop_normals = loop_normals.reshape(-1, 3)
-
-        vert_normals = np.zeros((len(mesh.vertices), 3), dtype=np.float32)
-
-        vert_normals[loop_index[v_index]] = loop_normals[v_index]
-
-        if coord_transform and isinstance(coord_transform, Matrix):
-            mat_rot = np.array(coord_transform)[:3, :3]
-            vert_normals = vert_normals @ mat_rot.T
-            lengths = np.linalg.norm(vert_normals, axis=1, keepdims=True)
-            lengths[lengths == 0] = 1
-            vert_normals = vert_normals / lengths  
-
-        mesh_out.set_normal(vert_normals.astype(np.float16))
-
-    # -- UVS --
-    for layer in mesh.uv_layers:
-        for n in range(1,4):
-            if f"uv{n}" == layer.name:
-                loop_uvs = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-                layer.data.foreach_get("uv", loop_uvs)
-                loop_uvs = loop_uvs.reshape(-1, 2)
-
-                vert_uvs = np.zeros((len(mesh.vertices), 2), dtype=np.float32)
-
-                vert_uvs[loop_index[v_index]] = loop_uvs[v_index]
-
-                mesh_out.set_uv(n, vert_uvs)
-
-    # -- COLORS --
-    if "Color" in mesh.color_attributes:
-        color =  mesh.color_attributes["Color"].data
-
-        loop_colors = np.empty(len(mesh.loops) * 4, dtype=np.float32)
-        color.foreach_get("color", loop_colors)
-        loop_colors = np.clip(loop_colors* 255, 0, 255).astype(np.uint8)
-        loop_colors = loop_colors.reshape(-1, 4)
-
-        vert_colors = np.zeros((len(mesh.vertices), 4), dtype=np.uint8)
-        vert_colors[loop_index[v_index]] = loop_colors[v_index]
-
-        mesh_out.set_color(vert_colors)
-
-    # -- TANGENTS --
-    # Only calculate tangents if uv1 layer exists and has data
-    uv1_layer = mesh.uv_layers.get("uv1")
-    if uv1_layer is not None and len(mesh.loops) > 0:
-        # Check if all faces are tris/quads before calculating tangents
-        has_ngons = any(len(p.vertices) > 4 for p in mesh.polygons)
-        
-        if has_ngons:
-            # Triangulate the mesh temporarily for tangent calculation
-            import bmesh
-            bm = bmesh.new()
-            bm.from_mesh(mesh)
-            bmesh.ops.triangulate(bm, faces=bm.faces[:])
-            
-            # Create a temporary mesh for tangent calculation
-            temp_mesh = bpy.data.meshes.new("_temp_tangent_mesh")
-            bm.to_mesh(temp_mesh)
-            bm.free()
-            
-            # Check if UV layer was copied to temp mesh
-            if "uv1" not in temp_mesh.uv_layers:
-                print("[DSTS] Warning: UV layer 'uv1' not found in triangulated mesh, skipping tangent calculation")
-                bpy.data.meshes.remove(temp_mesh)
-            else:
-                temp_mesh.calc_tangents(uvmap="uv1")
-                
-                # Build mapping from original vertices to temp mesh loops
-                temp_loop_index = np.empty(len(temp_mesh.loops), dtype=np.int32)
-                temp_mesh.loops.foreach_get("vertex_index", temp_loop_index)
-                _, temp_v_index = np.unique(temp_loop_index, return_index=True)
-                
-                loop_tangents = np.empty(len(temp_mesh.loops) * 3, dtype=np.float32)
-                loop_tangent_signs = np.empty(len(temp_mesh.loops), dtype=np.float32)
-                temp_mesh.loops.foreach_get("tangent", loop_tangents)
-                temp_mesh.loops.foreach_get("bitangent_sign", loop_tangent_signs)
-                loop_tangents = loop_tangents.reshape(-1, 3)
-                
-                # Map to vertices using temp mesh indices
-                vert_tangents_3 = np.zeros((len(mesh.vertices), 3), dtype=np.float32)
-                vert_tangent_signs = np.zeros(len(mesh.vertices), dtype=np.float32)
-                vert_tangents_3[temp_loop_index[temp_v_index]] = loop_tangents[temp_v_index]
-                vert_tangent_signs[temp_loop_index[temp_v_index]] = loop_tangent_signs[temp_v_index]
-                
-                # Clean up temp mesh
-                bpy.data.meshes.remove(temp_mesh)
-                
-                if coord_transform and isinstance(coord_transform, Matrix):
-                    mat_rot = np.array(coord_transform)[:3, :3]
-                    vert_tangents_3 = vert_tangents_3 @ mat_rot.T
-                    lengths = np.linalg.norm(vert_tangents_3, axis=1, keepdims=True)
-                    lengths[lengths == 0] = 1
-                    vert_tangents_3 = vert_tangents_3 / lengths
-                
-                vert_tangents = np.column_stack([vert_tangents_3, vert_tangent_signs])
-                mesh_out.set_tangent(vert_tangents.astype(np.float16))
+    for name, values in vertex_attributes.items():
+        if name in ("uv1", "uv2", "uv3"):
+            mesh_out.set_uv(int(name[-1]), values)
         else:
-            mesh.calc_tangents(uvmap="uv1")
-            
-            loop_tangents = np.empty(len(mesh.loops) * 3, dtype=np.float32)
-            loop_tangent_signs = np.empty(len(mesh.loops), dtype=np.float32)
-            mesh.loops.foreach_get("tangent", loop_tangents)
-            mesh.loops.foreach_get("bitangent_sign", loop_tangent_signs)
-            loop_tangents = loop_tangents.reshape(-1, 3)
-
-            if coord_transform and isinstance(coord_transform, Matrix):
-                mat_rot = np.array(coord_transform)[:3, :3]
-                loop_tangents = loop_tangents @ mat_rot.T
-                lengths = np.linalg.norm(loop_tangents, axis=1, keepdims=True)
-                lengths[lengths == 0] = 1
-                loop_tangents = loop_tangents / lengths
-
-            loop_tangents = np.column_stack([loop_tangents, loop_tangent_signs])
-
-            vert_tangents = np.zeros((len(mesh.vertices), 4), dtype=np.float32)
-            vert_tangents[loop_index[v_index]] = loop_tangents[v_index]
-            
-            mesh_out.set_tangent(vert_tangents.astype(np.float16))
+            getattr(mesh_out, f"set_{name}")(values)
 
     # -- WEIGHTS --
     if skeleton is not None:
@@ -414,7 +408,7 @@ def export_mesh_object(mesh_obj, skeleton = None, coord_transform = Matrix.Rotat
 
         # Limit to 4 groups per vertex (game format limitation)
         max_groups = 4
-        groups_per_vertex = min(max([len(v.groups) for v in mesh.vertices]), max_groups)
+        groups_per_vertex = min(max((len(v.groups) for v in mesh.vertices), default=0), max_groups)
         
         vert_indices = np.zeros((len(mesh_obj.data.vertices), groups_per_vertex), dtype=np.uint8)
         vert_weights = np.zeros((len(mesh_obj.data.vertices), groups_per_vertex), dtype=np.float32)
@@ -436,13 +430,10 @@ def export_mesh_object(mesh_obj, skeleton = None, coord_transform = Matrix.Rotat
             if total > 0:
                 vert_weights[vi] /= total
 
-        mesh_out.set_index(vert_indices)
-        mesh_out.set_weight(vert_weights.astype(np.float16))
+        mesh_out.set_index(vert_indices[sources])
+        mesh_out.set_weight(vert_weights[sources].astype(np.float16))
 
     # -- ATTRIBUTES --
-    mat = mesh.materials[0]
-    g_node = next(n for n in mat.node_tree.nodes if n.type == "GROUP" and n.node_tree.name == f"DSTS_Data-{mat.name}")
-    data_node = next(n for n in g_node.node_tree.nodes if type(n) == data.material_nodes.ShaderDataNode)
     attrs = []
     for at in data_node.attributes:
         attribute = dsts_formats.MeshAttribute()

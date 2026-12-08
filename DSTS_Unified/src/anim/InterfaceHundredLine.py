@@ -1,3 +1,5 @@
+import math
+
 from .Interface import AnimFile
 from .BinaryHundredLine import AnimFileBinary as AnimFileBinaryHundredLine, KeyframeChunk
 from .Utils import categorise_channels
@@ -8,11 +10,19 @@ class AnimFileHundredLine(AnimFile):
     def __init__(self):
         super().__init__()
         self.unknown_section = [0.,0.,0.,0.,1.,0.,0.,0.]
+        self.frame_end = 0
     
     @classmethod
     def from_binary(cls, binary):
         instance = super().from_binary(binary)
         instance.unknown_section = binary.unknown_section
+        instance.frame_end = max(0, binary.frame_count - 1)
+        duration_frames = binary.animation_duration * binary.playback_rate
+        if math.isfinite(duration_frames) and duration_frames >= 0:
+            duration_end = round(duration_frames)
+            if (duration_end + 1) % 0x10000 == binary.frame_count:
+                # The header's uint16 frame count wraps on long clips.
+                instance.frame_end = duration_end
         return instance
         
     def to_file(self, path):
@@ -74,7 +84,7 @@ class AnimFileHundredLine(AnimFile):
         max_rot_kf = max((max(self.rotations     [idx]) for idx in animated_rotations), default=0)
         max_scl_kf = max((max(self.scales        [idx]) for idx in animated_scales),    default=0)
         max_fcs_kf = max((max(self.float_channels[idx]) for idx in animated_fcs),       default=0)
-        max_kf = max((max_pos_kf, max_rot_kf, max_scl_kf, max_fcs_kf))
+        max_kf = max(max_pos_kf, max_rot_kf, max_scl_kf, max_fcs_kf, self.frame_end)
         
         # Finish filling out the header
         binary.playback_rate           = self.playback_rate

@@ -3,7 +3,6 @@
 A Blender add-on for importing and exporting `.geom` models and `.anim` animations from **Digimon Story Time Stranger**.
 
 ![Blender](https://img.shields.io/badge/Blender-4.5_LTS-orange?logo=blender)
-![License](https://img.shields.io/badge/License-MIT-blue)
 
 ## Features
 
@@ -11,7 +10,9 @@ A Blender add-on for importing and exporting `.geom` models and `.anim` animatio
 - Full skeleton/armature support
 - Meshes with materials and textures
 - Vertex attributes: positions, normals, UVs (up to 3 layers), vertex colors, tangents
+- UV seams and split corner attributes preserved on export
 - Bone weights (up to 4 influences per vertex)
+- Perspective camera import with matching camera animation preview
 - Custom image folder selection during import
 - **Import textures**: Supports `.img`, `.dds`, and `.png` formats
 - **Export textures**: As `.img` (DDS) or `.png`
@@ -21,6 +22,7 @@ A Blender add-on for importing and exporting `.geom` models and `.anim` animatio
 - Auto-import animations matching the geom filename
 - Export single NLA track or batch export all tracks
 - Rotation, position, and scale keyframes
+- Editable float channels for material and effect animation
 
 ### Quality of Life
 - **Export All**: One-click export of geom, textures, and all animations
@@ -47,6 +49,16 @@ A Blender add-on for importing and exporting `.geom` models and `.anim` animatio
 | **DSTS Animation** | Import `.anim` file(s) to an existing armature |
 
 Each imported animation gets a muted NLA track. Unmute a track in Blender's NLA Editor to preview it.
+
+#### Previewing native cameras
+
+Import a camera `.geom` with its matching `.anim` in the same folder. Select the camera object in the imported collection and press **Ctrl+Numpad 0** in the 3D Viewport to make it the active camera. Unmute its armature's NLA track to play the shot.
+
+#### Editing animation float channels
+
+In the Graph Editor, look for **DSTS Float Channels** in the imported action. Each curve animates an armature object custom property named `DSTS Float Channel <index>`. When the model's `.geom` declares the target, the property tooltip identifies its material and uniform component.
+
+Model export preserves each imported material animation binding and updates its material hash if the Blender material was renamed. If Blender asks for the source model, reimport its original `.geom` to recover the bindings. Effects such as UV-offset blinking still need Blender shader wiring for preview.
 
 #### Geom Import Options
 - **Custom Images Folder**: Enable to select a custom folder for textures instead of the default `<geom_folder>/images/`
@@ -92,6 +104,7 @@ output_folder/
 
 - Maximum 4 bone influences per vertex (additional influences are automatically reduced to top 4 by weight)
 - Meshes with n-gons are automatically triangulated for tangent calculation
+- Camera `.geom` files support camera preview. Use standalone `.anim` export for camera animation edits and keep the original camera `.geom`.
 
 ## Credits
 
@@ -102,7 +115,7 @@ output_folder/
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+The bundled Blunger and ExBiP code includes [Pherakki's MIT license notice](DSTS_Unified/external/LICENSE).
 
 ## Contributing
 

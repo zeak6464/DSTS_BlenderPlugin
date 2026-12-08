@@ -1,11 +1,55 @@
 import bpy
+import math
 import os
 import re
+import struct
 
 from pathlib import Path
 
 from . import dsts_formats
 from .. import data
+
+
+# The native codec uses legacy names for the three emission parameters.
+EMISSIVE_COLOR_ID = 301
+EMISSIVE_STRENGTH_ID = 302
+EMISSIVE_TEXTURE_ID = 303
+DIFFUSE_COLOR_ID = 25
+ALPHA_TEST_ID = 123
+GL_GREATER = 0x0204
+
+
+def connect_emission(group, shader, texture, tint, strength):
+    color = texture.outputs["Color"]
+    if tint is not None:
+        multiply = group.nodes.new("ShaderNodeMixRGB")
+        multiply.label = "Emission Tint"
+        multiply.blend_type = 'MULTIPLY'
+        multiply.inputs[0].default_value = 1.0
+        multiply.inputs[2].default_value = (*tint, 1.0)
+        group.links.new(color, multiply.inputs[1])
+        color = multiply.outputs["Color"]
+    group.links.new(color, shader.inputs["Emission Color"])
+    shader.inputs["Emission Strength"].default_value = 1.0 if strength is None else strength
+
+
+def connect_alpha_cutout(group, shader, texture, cutoff, opacity):
+    alpha = texture.outputs["Alpha"]
+    if opacity != 1.0:
+        multiply = group.nodes.new("ShaderNodeMath")
+        multiply.label = "Diffuse Opacity"
+        multiply.operation = 'MULTIPLY'
+        multiply.inputs[1].default_value = opacity
+        group.links.new(alpha, multiply.inputs[0])
+        alpha = multiply.outputs["Value"]
+
+    compare = group.nodes.new("ShaderNodeMath")
+    compare.label = "Diffuse Alpha Cutoff"
+    compare.operation = 'GREATER_THAN'
+    compare.inputs[1].default_value = cutoff
+    group.links.new(alpha, compare.inputs[0])
+    group.links.new(compare.outputs["Value"], shader.inputs["Alpha"])
+
 
 def layout_columns(node_groups, column_map, x_step=300, y_step=-220):
     """
@@ -96,26 +140,43 @@ def find_texture_file(tex_folder, tex_name):
     return None
 
 
-def get_image(tex_path, fallback_size=(1024, 1024)):
+def get_image(tex_path, fallback_size=(1024, 1024), *, channel_packed=False):
     tex_path = bpy.path.abspath(tex_path)
 
-    # Check if any existing image matches this path (even if missing on disk)
+    # Opacity textures sharing the file need their own alpha interpretation.
+    packed_source = None
     for img in bpy.data.images:
-        if bpy.path.abspath(img.filepath) == tex_path:
+        if bpy.path.abspath(img.filepath) != tex_path:
+            continue
+        if (img.alpha_mode == 'CHANNEL_PACKED') == channel_packed:
             return img
+        if img.packed_file is not None:
+            packed_source = img
 
-    # If path exists -> load the file
-    if os.path.exists(tex_path):
-        return bpy.data.images.load(tex_path)
+    if packed_source is not None:
+        img = packed_source.copy()
+    elif os.path.exists(tex_path):
+        img = bpy.data.images.load(tex_path, check_existing=False)
+    else:
+        name = os.path.basename(tex_path) or tex_path
+        img = bpy.data.images.new(name=name, width=fallback_size[0], height=fallback_size[1])
+        img.filepath = tex_path
 
-    # Otherwise create ONE shared placeholder for this path
-    name = os.path.basename(tex_path) or tex_path  # stable identifier
-    img = bpy.data.images.new(name=name, width=fallback_size[0], height=fallback_size[1])
-
-    # Store the intended filepath so future requests will match this same image
-    img.filepath = tex_path
+    if channel_packed:
+        img.alpha_mode = 'CHANNEL_PACKED'
+    elif img.alpha_mode == 'CHANNEL_PACKED':
+        img.alpha_mode = 'STRAIGHT'
 
     return img
+
+
+def texture_export_name(image):
+    name = image.name
+    filename = Path(image.filepath).name
+    # Blender suffixes the second datablock when two roles use the same file.
+    if filename and re.sub(r"\.[0-9]{3,}$", "", name) == filename:
+        name = filename
+    return Path(name).stem
 
 def resolve_material(collection, mat, mat_data, tex_folder):
 
@@ -151,7 +212,8 @@ def resolve_material(collection, mat, mat_data, tex_folder):
     # Create Principled BSDF inside group
     # ---------------------------------------------------------------------
     principled = g_nodes.new("ShaderNodeBsdfPrincipled")
-    if any([s in mat_data.name for s in ["eye_","MTR_line"]]):
+    hide_preview = any(name in mat_data.name for name in ("eye_", "MTR_line"))
+    if hide_preview:
         #no idea how to render these, just hide for now
         principled.inputs['Alpha'].default_value = 0.0
 
@@ -224,7 +286,11 @@ def resolve_material(collection, mat, mat_data, tex_folder):
         g_links.new(overlay_eye_2.outputs["Color"], principled.inputs["Base Color"])
         g_links.new(overlay_eye_normal.outputs["Color"], normal_node.inputs["Color"])
 
-    diffuse_texture_found = False
+    diffuse_texture = None
+    diffuse_opacity = 1.0
+    emission_texture = None
+    emission_tint = None
+    emission_strength = None
 
     for uniform in mat_data.uniforms:
         if uniform.uniform_type == "texture":
@@ -237,18 +303,19 @@ def resolve_material(collection, mat, mat_data, tex_folder):
 
             tex_node = g_nodes.new("ShaderNodeTexImage")
             tex_node["unknown_0xC"] = uniform.unknown_0xC
-            tex_node.image = get_image(tex_path)
+            packed_mask = uniform.parameter_name == "OverlayMaskSampler"
+            tex_node.image = get_image(tex_path, channel_packed=packed_mask)
             tex_node.label = "DSTS-" + uniform.parameter_name
 
             if uniform.parameter_name == "DiffuseColor":
-                diffuse_texture_found = True
+                diffuse_texture = tex_node
                 tex_node.image.colorspace_settings.name = 'sRGB'
                 if is_eye:
                     g_links.new(tex_node.outputs["Color"], overlay_eye_2.inputs["Color1"])
                 else:
                     g_links.new(tex_node.outputs["Color"], principled.inputs["Base Color"])
 
-            if uniform.parameter_name == "OverlayMaskSampler":
+            if packed_mask:
                 tex_node.image.colorspace_settings.name = 'sRGB'
 
                 invert_node = g_nodes.new("ShaderNodeInvert")
@@ -260,10 +327,9 @@ def resolve_material(collection, mat, mat_data, tex_folder):
                 g_links.new(sep_node.outputs["Green"], principled.inputs["Metallic"])
                 g_links.new(invert_node.outputs["Color"], principled.inputs["Roughness"])
 
-            if uniform.parameter_name == "LightPixelProj":
+            if uniform.parameter_id == EMISSIVE_TEXTURE_ID:
                 tex_node.image.colorspace_settings.name = 'sRGB'
-                g_links.new(tex_node.outputs["Color"], principled.inputs["Emission Color"])
-                principled.inputs["Emission Strength"].default_value = 1.0
+                emission_texture = tex_node
 
             elif uniform.parameter_name == "OverlayNormalSampler" and is_eye:
                 tex_node.image.colorspace_settings.name = 'sRGB'
@@ -295,6 +361,17 @@ def resolve_material(collection, mat, mat_data, tex_folder):
                 g_links.new(tex_node.outputs["Alpha"], overlay_eye_normal.inputs["Fac"])
 
         elif uniform.uniform_type == "float":
+            values = tuple(float(value) for value in uniform.value)
+            if uniform.parameter_id == EMISSIVE_COLOR_ID and len(values) == 3:
+                if all(math.isfinite(value) and value >= 0.0 for value in values):
+                    emission_tint = values
+            elif uniform.parameter_id == EMISSIVE_STRENGTH_ID and len(values) == 1:
+                if math.isfinite(values[0]) and values[0] >= 0.0:
+                    emission_strength = values[0]
+            elif uniform.parameter_id == DIFFUSE_COLOR_ID and len(values) == 4:
+                if 0.0 <= values[3] <= 1.0:
+                    diffuse_opacity = values[3]
+
             float_node = g_nodes.new(type="DSTS_ShaderFloatUniform")
 
             float_node.label = "DSTS-" + uniform.parameter_name
@@ -302,30 +379,40 @@ def resolve_material(collection, mat, mat_data, tex_folder):
             char_width = 8
             float_node.width = base_width + len(float_node.label) * char_width
 
-            for value in uniform.value:
+            for value in values:
                 val = float_node.values.add()
                 val.value = value
 
 
     # Fallback for base color
-    if not diffuse_texture_found:
+    if diffuse_texture is None:
         attr_node = g_nodes.new("ShaderNodeAttribute")
         attr_node.attribute_name = "Color"
         g_links.new(attr_node.outputs["Color"], principled.inputs["Base Color"])
 
+    alpha_cutoff = None
     for setting in mat_data.settings:
-            setting_node = g_nodes.new(type="DSTS_ShaderSetting")
+        payload = bytes(setting.value)
+        if setting.parameter_id == ALPHA_TEST_ID and len(payload) == 16:
+            comparison, threshold = struct.unpack_from("<If", payload)
+            if comparison == GL_GREATER and 0.0 <= threshold <= 1.0:
+                alpha_cutoff = threshold
 
-            setting_node.label = "DSTS-" + setting.parameter_name
-            base_width = 30
-            char_width = 8
-            setting_node.width = base_width + len(setting_node.label) * char_width
+        setting_node = g_nodes.new(type="DSTS_ShaderSetting")
+        setting_node.label = "DSTS-" + setting.parameter_name
+        setting_node.width = 30 + len(setting_node.label) * 8
+        setting_node["unknown_0x12"] = setting.unknown_0x12
+        for value in payload:
+            setting_node.values.add().value = value
 
-            setting_node["unknown_0x12"] = setting.unknown_0x12
-
-            for value in list(bytes(setting.value)):
-                val = setting_node.values.add()
-                val.value = value
+    if emission_texture is not None:
+        connect_emission(group, principled, emission_texture, emission_tint, emission_strength)
+        # The native alpha setting also appears on opaque materials. Apply it to
+        # textured effects with authored emission and a separate diffuse atlas.
+        if (diffuse_texture is not None and alpha_cutoff is not None and emission_tint is not None
+                and emission_strength is not None and not hide_preview and not is_eye):
+            mat.surface_render_method = 'DITHERED'
+            connect_alpha_cutout(group, principled, diffuse_texture, alpha_cutoff, diffuse_opacity)
 
     # ------------------------------------------------------------
     # Organize nodes into columns
@@ -401,20 +488,27 @@ def resolve_material(collection, mat, mat_data, tex_folder):
 
     links.new(group_node.outputs["Shader"], output.inputs["Surface"])
 
+def get_shader_data(mat):
+    for group in mat.node_tree.nodes:
+        if group.type == "GROUP" and group.node_tree and group.node_tree.name.startswith("DSTS_Data-"):
+            for node in group.node_tree.nodes:
+                if isinstance(node, data.material_nodes.ShaderDataNode):
+                    return node
+    raise ValueError(f"Material '{mat.name}' is missing DSTS shader data.")
+
+
 def export_material(mat):
     mat_out = dsts_formats.Material()
+    shader_data = get_shader_data(mat)
 
-    g_node = next(n for n in mat.node_tree.nodes if n.type == "GROUP" and n.node_tree.name.startswith(f"DSTS_Data-{mat.name}") )
-    g_tree = g_node.node_tree
-
-    for node in g_tree.nodes:
+    for node in shader_data.id_data.nodes:
         if type(node) == data.material_nodes.ShaderDataNode:
             for i in range(14):
                 mat_out.shaders[i].name = node.shader_strings[i].value
         elif type(node) == bpy.types.ShaderNodeTexImage and node.label.startswith("DSTS-"):
             uniform = dsts_formats.ShaderUniform()
             uniform.parameter_name = node.label[5:]
-            uniform.value = Path(node.image.name).stem
+            uniform.value = texture_export_name(node.image)
             uniform.unknown_0xC = node['unknown_0xC']
 
             mat_out.uniforms.append(uniform)

@@ -3,6 +3,7 @@ import os
 import re
 import base64
 import shutil
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,9 +19,22 @@ from . import skeleton
 from . import mesh
 from . import material
 from . import utils
+from .camera import create_camera_previews, read_camera_section
+from .float_targets import (
+    FLOAT_CHANNEL_BINDINGS_PROPERTY,
+    FLOAT_CHANNEL_TARGETS_PROPERTY,
+    describe_float_channel_bindings,
+    read_float_channel_bindings,
+    resolve_float_channel_bindings,
+    store_float_channel_bindings,
+    write_float_channel_bindings,
+)
 from .nlst import write_nlst
-from .. import data
 from .anim.nla import import_animation
+
+CAMERA_COUNT_PROPERTY = "DSTS Native Camera Count"
+FLOAT_CHANNEL_READ_ERROR_PROPERTY = "DSTS Float Channel Read Error"
+
 
 def import_geom(context, filepath, images_folder=None):
     if not Path(filepath).is_file():
@@ -32,7 +46,31 @@ def import_geom(context, filepath, images_folder=None):
         dsts_formats.set_throw_errors(False)
         dsts_formats.set_error_list([])
         geom = dsts_formats.Geom.from_file(filepath)
-        new_collection, armature_obj = _build_geom_collection(context, filepath, geom, images_folder)
+        camera_section = read_camera_section(filepath)
+        float_channel_error = None
+        try:
+            bindings = read_float_channel_bindings(filepath)
+        except (OSError, ValueError, struct.error) as error:
+            float_channel_error = str(error)
+            bindings = ()
+        float_targets = describe_float_channel_bindings(bindings, geom.materials)
+        new_collection, armature_obj, bone_name_map, source_materials = _build_geom_collection(
+            context, filepath, geom, images_folder,
+        )
+        if bindings:
+            new_collection[FLOAT_CHANNEL_BINDINGS_PROPERTY] = store_float_channel_bindings(bindings, source_materials)
+            if armature_obj:
+                armature_obj[FLOAT_CHANNEL_TARGETS_PROPERTY] = float_targets
+        if float_channel_error:
+            new_collection[FLOAT_CHANNEL_READ_ERROR_PROPERTY] = float_channel_error
+        if camera_section.count:
+            new_collection[CAMERA_COUNT_PROPERTY] = camera_section.count
+        if camera_section.camera_only:
+            new_collection.name = Path(filepath).stem
+        camera_warnings = create_camera_previews(
+            camera_section.records, armature_obj, new_collection, bone_name_map=bone_name_map,
+            absolute_motion=camera_section.camera_only,
+        )
         error_list = dsts_formats.get_error_list()
     finally:
         dsts_formats.set_throw_errors(error_state_old)
@@ -40,6 +78,11 @@ def import_geom(context, filepath, images_folder=None):
 
     benign_warnings = ("float channels", "ibpm does not match", "light data", "camera data")
     errors = [error for error in error_list if not any(warning in error.lower() for warning in benign_warnings)]
+    if float_channel_error:
+        errors.append(f"Could not read material animation bindings. {float_channel_error}")
+    if camera_section.warning:
+        errors.append(camera_section.warning)
+    errors.extend(camera_warnings)
     if errors:
         messages = "\n\n".join(errors)
         if bpy.app.background:
@@ -66,6 +109,7 @@ def _build_geom_collection(context, filepath, geom, images_folder):
 
     # Import Materials
     blender_materials = {}
+    source_materials = {}
     # Use custom images folder if provided, otherwise default to geom_folder/images
     if images_folder:
         base_path = images_folder.rstrip(os.sep)
@@ -74,6 +118,7 @@ def _build_geom_collection(context, filepath, geom, images_folder):
     
     for mat_data in geom.materials:
         mat = bpy.data.materials.new(name=mat_data.name)
+        source_materials.setdefault(mat_data.name_hash, []).append(mat)
         # Fix name collision handled by Blender
         mat_data.name = mat.name 
         material.resolve_material(new_collection, mat, mat_data, base_path)
@@ -95,8 +140,7 @@ def _build_geom_collection(context, filepath, geom, images_folder):
             {"count": attr.count, "offset": attr.offset, "atype": attr.atype, "dtype": attr.dtype}
             for attr in mesh_obj.mesh_attributes
         ]
-        g_node = next(n for n in mat.node_tree.nodes if n.type == "GROUP" and n.node_tree.name.startswith(f"DSTS_Data-{mat.name}") )
-        data_node = next(n for n in g_node.node_tree.nodes if type(n) == data.material_nodes.ShaderDataNode)
+        data_node = material.get_shader_data(mat)
         if len(data_node.attributes) == 0:
             data_node.bytes_per_vertex = mesh_obj.bytes_per_vertex
             for attr in attr_list:
@@ -104,7 +148,7 @@ def _build_geom_collection(context, filepath, geom, images_folder):
                 at.count, at.offset, at.atype, at.dtype = attr.values()
 
 
-    return new_collection, armature_obj
+    return new_collection, armature_obj, bone_name_map, source_materials
 
 
 def import_animations_for_geom(geom_filepath, armature_obj):
@@ -127,10 +171,18 @@ def import_animations_for_geom(geom_filepath, armature_obj):
             print(f"[DSTS] Warning: could not import {path}: {error}")
 
 
-def export_geom(collection):
+def export_geom(collection, *, material_hashes=None):
     armatures = [obj for obj in collection.objects if obj.type == "ARMATURE"]
     if not armatures:
         raise ValueError(f"Collection '{collection.name}' needs an armature to export a DSTS model.")
+
+    if collection.get(CAMERA_COUNT_PROPERTY):
+        raise ValueError("DSTS camera models support preview and .anim export. Exporting this .geom would omit its native camera data.")
+    bindings = collection.get(FLOAT_CHANNEL_BINDINGS_PROPERTY)
+    if collection.get(FLOAT_CHANNEL_READ_ERROR_PROPERTY) or (
+        bindings is None and FLOAT_CHANNEL_TARGETS_PROPERTY in armatures[0]
+    ):
+        raise ValueError("Reimport the source .geom to recover its material animation bindings before exporting.")
 
     model_properties = ("unknown_0x10", "unknown_0x30", "unknown_0x34", "CLUT")
     missing = [name for name in model_properties if name not in collection]
@@ -155,23 +207,31 @@ def export_geom(collection):
 
     geom.skeleton = skeleton.export_skeleton(armatures[0])
 
-    name_to_mat = {}
-    for mat in dict.fromkeys(obj.data.materials[0] for obj in mesh_objects):
+    materials = dict.fromkeys(obj.data.materials[0] for obj in mesh_objects)
+    if bindings:
+        # Include animated materials even when the source model had no mesh using them.
+        for entry in bindings.values():
+            bound_material = entry.get("material")
+            if isinstance(bound_material, bpy.types.Material):
+                materials.setdefault(bound_material, None)
+    for mat in materials:
         try:
             mat_data = material.export_material(mat)
         except (AttributeError, KeyError, StopIteration) as error:
             raise ValueError(f"Material '{mat.name}' is missing DSTS shader data.") from error
         geom.materials.append(mat_data)
-        name_to_mat[mat_data.name] = mat_data
+        materials[mat] = mat_data
 
     for obj in mesh_objects:
         mesh_out = mesh.export_mesh_object(obj, geom.skeleton)
-        mat_name = obj.data.materials[0].name
-        mesh_out.material = name_to_mat[mat_name]
+        mesh_out.material = materials[obj.data.materials[0]]
         geom.meshes.append(mesh_out)
 
     for obj in [*geom.skeleton.bones] + [*geom.materials] + [*geom.meshes]:
         obj.name = re.sub(r"\.[0-9]{3}$", "", obj.name)
+
+    if material_hashes is not None:
+        material_hashes.update((mat, mat_data.name_hash) for mat, mat_data in materials.items())
 
     return geom
 
@@ -182,12 +242,15 @@ def export_geom_files(collection, filepath):
     if output.suffix.lower() != ".geom":
         raise ValueError("Choose a .geom output file.")
 
-    geom = export_geom(collection)
+    material_hashes = {}
+    geom = export_geom(collection, material_hashes=material_hashes)
+    bindings = resolve_float_channel_bindings(collection.get(FLOAT_CHANNEL_BINDINGS_PROPERTY, {}), material_hashes)
     name_list = output.with_suffix(".nlst")
     with TemporaryDirectory(prefix=".dsts-", dir=output.parent) as directory:
         staged_model = Path(directory) / output.name
         staged_names = Path(directory) / name_list.name
         geom.to_file(str(staged_model))
+        write_float_channel_bindings(staged_model, bindings)
         staged_names.write_bytes(write_nlst(geom).encode("utf-8"))
 
         previous_names = staged_names.with_suffix(".backup")
@@ -230,8 +293,7 @@ def export_textures(collection, output_dir, as_png=False, *, on_warning=None):
         warn(f"Could not create texture folder '{images_dir}': {error}")
         return []
     
-    exported = []
-    processed_images = set()
+    images = {}
     
     # Find all materials in the collection
     for obj in collection.objects:
@@ -247,28 +309,26 @@ def export_textures(collection, output_dir, as_png=False, *, on_warning=None):
                 if node.type == "GROUP" and node.node_tree and node.node_tree.name.startswith(f"DSTS_Data-"):
                     # Search inside the group for texture nodes
                     for g_node in node.node_tree.nodes:
-                        if isinstance(g_node, bpy.types.ShaderNodeTexImage) and g_node.image:
-                            img = g_node.image
-                            
-                            # Skip if already processed
-                            if img.name in processed_images:
-                                continue
-                            processed_images.add(img.name)
-                            
-                            # Get texture name (without extension)
-                            tex_name = os.path.splitext(img.name)[0]
-                            
-                            try:
-                                if as_png:
-                                    output_path = os.path.join(images_dir, tex_name + ".png")
-                                    export_image_as_png(img, output_path)
-                                else:
-                                    output_path = os.path.join(images_dir, tex_name + ".img")
-                                    export_image_as_dds(img, output_path)
-                                exported.append(tex_name)
-                            except Exception as error:
-                                warn(f"Failed to export texture '{tex_name}': {error}")
-    
+                        if not isinstance(g_node, bpy.types.ShaderNodeTexImage) or not g_node.image:
+                            continue
+                        image = g_node.image
+                        name = material.texture_export_name(image)
+                        source = os.path.normcase(bpy.path.abspath(image.filepath)) if image.filepath else image.name
+                        key = (source, name)
+                        # When two roles use one texture, preserve its independent alpha channel.
+                        if key not in images or image.alpha_mode == 'CHANNEL_PACKED':
+                            images[key] = image
+
+    extension = ".png" if as_png else ".img"
+    export_image = export_image_as_png if as_png else export_image_as_dds
+    exported = []
+    for (_, name), image in images.items():
+        try:
+            export_image(image, os.path.join(images_dir, name + extension))
+            exported.append(name)
+        except Exception as error:
+            warn(f"Failed to export texture '{name}': {error}")
+
     return exported
 
 
@@ -395,21 +455,24 @@ def export_image_as_dds(image, output_path):
 
 
 def export_image_as_png(image, output_path):
-    """
-    Export a Blender image to PNG format.
-    """
-    # Store original settings
-    original_path = image.filepath_raw
-    original_format = image.file_format
-    
+    """Save PNG without changing the original image's path or file format."""
+    png_image = image.copy()
     try:
-        # Set up for PNG export
-        image.filepath_raw = output_path
-        image.file_format = 'PNG'
-        image.save()
+        # Load the copy before changing its format. Loading DDS sets an internal
+        # format that Blender cannot restore through Image.file_format.
+        pixel_count = len(png_image.pixels)
+        if not pixel_count:
+            raise ValueError(f"Image {image.name} has no pixels to export")
+        if image.is_dirty:
+            import numpy as np
+
+            # Copying an image datablock reloads its pixels from the source.
+            pixels = np.empty(pixel_count, dtype=np.float32)
+            image.pixels.foreach_get(pixels)
+            png_image.pixels.foreach_set(pixels)
+        png_image.file_format = 'PNG'
+        png_image.save(filepath=os.fspath(output_path), save_copy=True)
     finally:
-        # Restore original settings
-        image.filepath_raw = original_path
-        image.file_format = original_format
+        bpy.data.images.remove(png_image)
     
     return True
